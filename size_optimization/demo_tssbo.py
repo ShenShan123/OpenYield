@@ -164,7 +164,8 @@ class TSSBOOptimizer:
             params = self.parameter_space.convert_params(x_01)
             objectives, constraints, result, success = eval_fn(params)
             if success and result:
-                merit = result.get("merit", float("-inf"))
+                # Keep NumPy scalars from promoting the Torch GP targets to float64.
+                merit = float(result.get("merit", float("-inf")))
             else:
                 merit = float("-inf")
             results.append((objectives, constraints, result, success, merit, x_01))
