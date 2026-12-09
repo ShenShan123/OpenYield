@@ -15,6 +15,7 @@ try:
 except ImportError:
     torch = None
 import random
+import tempfile
 import time
 import traceback
 import yaml
@@ -30,11 +31,20 @@ from config import SRAM_CONFIG
 # Import SRAM simulation modules
 # 导入SRAM仿真模块
 from PySpice.Unit import u_V, u_ns, u_Ohm, u_pF, u_A, u_mA
+from sram_compiler.equivalent_modeling import resolve_equivalent
 from sram_compiler.testbenches.sram_6t_core_MC_testbench import Sram6TCoreMcTestbench
 from sram_compiler.sizing import resolve_driver_sizes, resolve_timing
+from sram_compiler.sizing.driver_sizing import _digest, _peripheral_inputs
 from sram_compiler.sizing.table import physical_context
 from utils import estimate_bitcell_area, estimate_total_area, estimate_array_area, estimate_scaled_array_area
 from utils.plotting import plot_merit_history, plot_pareto_frontier
+
+
+# Default optimizer read-delay limit: 1.20x the untouched baseline read delay
+# for the active array, corner, PVT, RC, and equivalent-modeling context
+# (capped at timing_config.low_read). Callers can pass delay_limits=(r, w)
+# to override and skip the cached one-time baseline read simulation.
+_DEFAULT_READ_DELAY_MARGIN = 1.20
 
 
 def seed_set(seed):
@@ -1045,21 +1055,81 @@ def apply_params_to_sram_config(sram_config, params):
             sram_config.precharge.pmos_model.value = params["prc_p_model"]
 
 
+def _optimization_context(cfg, w_rc):
+    mode = resolve_equivalent(getattr(cfg, 'equivalent', None)).mode
+    return physical_context(w_rc, real_cell_mode=mode, interconnect=getattr(cfg, 'interconnect', None))
+
+
 @lru_cache(maxsize=64)
 def _baseline_sizes(rows, cols, mux, w_rc, configuration_stamp):
     """Cache a baseline before any candidate is applied; never run sizing SPICE here."""
     cfg = _load_sram_config_from_yaml()
     cfg.global_config.num_rows, cfg.global_config.num_cols = rows, cols
-    return resolve_driver_sizes(cfg, mux=mux, physical_context=physical_context(
-        w_rc, interconnect=getattr(cfg.global_config, 'interconnect', None)))
+    return resolve_driver_sizes(cfg, mux=mux, physical_context=_optimization_context(cfg.global_config, w_rc))
 
 
 @lru_cache(maxsize=64)
 def _baseline_timing(sizes, w_rc, configuration_stamp):
     cfg = _load_sram_config_from_yaml()
     cfg.global_config.num_rows, cfg.global_config.num_cols = sizes.rows, sizes.cols
-    return resolve_timing(cfg, sizes, physical_context(
-        w_rc, interconnect=getattr(cfg.global_config, 'interconnect', None)))
+    return resolve_timing(cfg, sizes, _optimization_context(cfg.global_config, w_rc))
+
+
+@lru_cache(maxsize=64)
+def _baseline_read_delay(
+    rows, cols, choose_mux, w_rc, corner, vdd, temperature, real_cell_mode, configuration_stamp
+):
+    """Measure and cache the nominal baseline read delay once per array/PVT context."""
+    cfg = _load_sram_config_from_yaml()
+    default_mode = resolve_equivalent(getattr(cfg.global_config, 'equivalent', None)).mode
+    default_vdd = float(cfg.global_config.vdd)
+    cfg.global_config.num_rows, cfg.global_config.num_cols = rows, cols
+    cfg.global_config.vdd = vdd
+    cfg.global_config.temperature = temperature
+    cfg.global_config.equivalent = {'mode': real_cell_mode}
+    ctx = _optimization_context(cfg.global_config, w_rc)
+    if real_cell_mode == default_mode and vdd == default_vdd:
+        sizes = _baseline_sizes(rows, cols, choose_mux, w_rc, configuration_stamp)
+        timing = _baseline_timing(sizes, w_rc, configuration_stamp)
+    else:
+        sizes = resolve_driver_sizes(cfg, mux=choose_mux, physical_context=ctx)
+        timing = resolve_timing(cfg, sizes, context=ctx)
+    with tempfile.TemporaryDirectory(prefix='openyield_baseline_read_') as tmp_dir:
+        mc_testbench = Sram6TCoreMcTestbench(
+            cfg,
+            sram_cell_type='SRAM_6T_CELL',
+            w_rc=w_rc,
+            pi_res=100 @ u_Ohm,
+            pi_cap=0.001 @ u_pF,
+            vth_std=0.05,
+            custom_mc=False,
+            variation_mode='nominal',
+            sweep_cell=False,
+            sweep_precharge=False,
+            sweep_senseamp=False,
+            sweep_wordlinedriver=False,
+            sweep_columnmux=False,
+            sweep_writedriver=False,
+            sweep_decoder=False,
+            corner=corner,
+            choose_columnmux=choose_mux,
+            driver_sizes=sizes,
+            timing_config=timing,
+            q_init_val=0,
+            sim_path=tmp_dir,
+        )
+        r_delay, _, _, _ = mc_testbench.run_mc_simulation(
+            operation='read',
+            target_row=rows - 1,
+            target_col=cols - 1,
+            mc_runs=1,
+            temperature=temperature,
+            vars=None,
+        )
+    read_delay = float(r_delay[0]) if isinstance(r_delay, (np.ndarray, list, tuple)) else float(r_delay)
+    if not np.isfinite(read_delay) or read_delay <= 0:
+        raise ValueError('Baseline read delay calibration returned an invalid delay')
+    return read_delay
 
 
 def _configuration_stamp():
@@ -1085,35 +1155,55 @@ def _configuration_stamp():
     return digest.hexdigest()
 
 
-def evaluate_sram(params, timeout=120, driver_sizes=None, timing_config=None):
+def evaluate_sram(params, timeout=120, driver_sizes=None, timing_config=None, delay_limits=None):
     """
-    Execute SRAM evaluation with given parameters
-    使用给定参数执行SRAM评估
+    Evaluate an SRAM candidate. Optional (read, write) delay limits are in seconds.
     """
-    # 获取项目根目录路径
-    current_dir = os.path.dirname(os.path.abspath(__file__))
-    project_root = os.path.dirname(current_dir)
-
-    sram_config = SRAM_CONFIG()
-    sram_config.load_all_configs(global_file=os.path.join(project_root, "sram_compiler/config_yaml/global.yaml"), circuit_configs={"SRAM_6T_CELL": os.path.join(project_root, "sram_compiler/config_yaml/sram_6t_cell.yaml"), "WORDLINEDRIVER": os.path.join(project_root, "sram_compiler/config_yaml/wordline_driver.yaml"), "PRECHARGE": os.path.join(project_root, "sram_compiler/config_yaml/precharge.yaml"), "COLUMNMUX": os.path.join(project_root, "sram_compiler/config_yaml/mux.yaml"), "SENSEAMP": os.path.join(project_root, "sram_compiler/config_yaml/sa.yaml"), "WRITEDRIVER": os.path.join(project_root, "sram_compiler/config_yaml/write_driver.yaml"), "DECODER": os.path.join(project_root, "sram_compiler/config_yaml/decoder.yaml")})
-
+    sram_config = _load_sram_config_from_yaml()
     num_rows, num_cols = int(params.get('num_rows', 32)), int(params.get('num_cols', 1))
     choose_mux = bool(params.get('choose_columnmux', False))
     sram_config.global_config.num_rows = num_rows
     sram_config.global_config.num_cols = num_cols
     w_rc = bool(params.get('w_rc', False))
-    if driver_sizes is None:
-        driver_sizes = _baseline_sizes(num_rows, num_cols, choose_mux, w_rc, _configuration_stamp())
-    if timing_config is None:
-        timing_config = _baseline_timing(driver_sizes, w_rc, _configuration_stamp())
-    # Apply candidate values only after the baseline has been frozen.
+    ctx = _optimization_context(sram_config.global_config, w_rc)
+    cell_type = 'SRAM_6T_CELL'
+    auto_sizes = driver_sizes is None
+    stamp = _configuration_stamp() if (auto_sizes or delay_limits is None) else None
+    if auto_sizes:
+        driver_sizes = _baseline_sizes(num_rows, num_cols, choose_mux, w_rc, stamp)
+        # Validate the untouched baseline before a peripheral change can replace it.
+        driver_sizes.validate_for(sram_config, cell_type, choose_mux, ctx)
+
     apply_params_to_sram_config(sram_config, params)
-    ctx = physical_context(w_rc, interconnect=getattr(sram_config.global_config, 'interconnect', None))
-    try:
-        driver_sizes.validate_for(sram_config, sram_config.global_config.sram_cell_type, choose_mux, ctx)
-    except ValueError:
+    if auto_sizes and _digest(_peripheral_inputs(sram_config)) != driver_sizes.peripheral_key:
         driver_sizes = resolve_driver_sizes(sram_config, mux=choose_mux, physical_context=ctx)
+    elif auto_sizes and timing_config is None:
+        timing_config = _baseline_timing(driver_sizes, w_rc, stamp)
+
+    driver_sizes.validate_for(sram_config, cell_type, choose_mux, ctx)
+    if timing_config is None:
         timing_config = resolve_timing(sram_config, driver_sizes, context=ctx)
+    if hasattr(timing_config, 'validate_for'):
+        timing_config.validate_for(sram_config, driver_sizes)
+
+    corner = params.get('corner', sram_config.global_config.corner)
+    vdd = float(sram_config.global_config.vdd)
+    temperature = float(sram_config.global_config.temperature)
+    real_cell_mode = resolve_equivalent(getattr(sram_config.global_config, 'equivalent', None)).mode
+    baseline_read = None
+    if delay_limits is None:
+        _, write_limit = map(float, sram_config.global_config.metrics.delay.upper)
+        baseline_read = _baseline_read_delay(
+            num_rows, num_cols, choose_mux, w_rc, corner, vdd, temperature, real_cell_mode, stamp
+        )
+        read_limit = baseline_read * _DEFAULT_READ_DELAY_MARGIN
+        budget = getattr(timing_config, 'low_read', 0)
+        if budget > 0:
+            read_limit = min(read_limit, float(budget))
+    else:
+        read_limit, write_limit = map(float, delay_limits)
+        if not all(np.isfinite(limit) and limit > 0 for limit in (read_limit, write_limit)):
+            raise ValueError('Read and write delay limits must be finite positive seconds')
 
     try:
         print(f"Starting SRAM evaluation with parameters: {params}")
@@ -1122,15 +1212,8 @@ def evaluate_sram(params, timeout=120, driver_sizes=None, timing_config=None):
 
         # Set simulation parameters
         # 设置仿真参数
-        vdd = 1.0
-        pdk_path = os.path.join(project_root, "tran_models/models_TT.spice")
         num_mc = 1
-        temperature = sram_config.global_config.temperature
 
-        if driver_sizes is None:
-            driver_sizes = resolve_driver_sizes(sram_config, mux=choose_mux,
-                                                physical_context=physical_context(
-                                                    w_rc, interconnect=getattr(sram_config.global_config, 'interconnect', None)))
         area = estimate_scaled_total_area(params, num_rows=num_rows, num_cols=num_cols,
                                           num_arrays=1, driver_sizes=driver_sizes)
         print(f"Estimated 6T SRAM cell area: {area*1e12:.2f} µm²")
@@ -1139,7 +1222,7 @@ def evaluate_sram(params, timeout=120, driver_sizes=None, timing_config=None):
         # 优化场景下直接使用固定参数值（不用 sweep 模式，否则需要 param_sweep_models.data 文件）
         mc_testbench = Sram6TCoreMcTestbench(
             sram_config,
-            sram_cell_type="SRAM_6T_CELL",
+            sram_cell_type=cell_type,
             w_rc=w_rc,
             pi_res=100 @ u_Ohm,
             pi_cap=0.001 @ u_pF,
@@ -1155,7 +1238,7 @@ def evaluate_sram(params, timeout=120, driver_sizes=None, timing_config=None):
             sweep_columnmux=False,
             sweep_writedriver=False,
             sweep_decoder=False,
-            corner="TT",  # or FF or SS or FS or SF
+            corner=corner,
             choose_columnmux=choose_mux,
             driver_sizes=driver_sizes,
             timing_config=timing_config,
@@ -1236,10 +1319,6 @@ def evaluate_sram(params, timeout=120, driver_sizes=None, timing_config=None):
             if not all(np.isfinite(value) and value > 0 for value in
                        (read_delay, write_delay, read_power, write_power, area)):
                 raise ValueError('Simulation returned invalid delay, power or area')
-            limits = sram_config.global_config.metrics.delay.upper
-            tc = mc_testbench.timing_config or timing_config
-            read_limit = float(tc.low_read) if (tc is not None and getattr(tc, "low_read", 0) > 0) else float(limits[0])
-            write_limit = float(limits[1])
             read_delay_feasible = read_delay <= read_limit
             write_delay_feasible = write_delay <= write_limit
             max_delay = max(read_delay, write_delay)
@@ -1259,6 +1338,10 @@ def evaluate_sram(params, timeout=120, driver_sizes=None, timing_config=None):
             # Construct detailed results
             # 构建详细结果
             result = {"hold_snm": hold_snm_val, "read_snm": read_snm_val, "write_snm": write_snm_val, "min_snm": min_snm, "read_power": read_power, "write_power": write_power, "max_power": max_power, "read_delay": read_delay, "write_delay": write_delay, "max_delay": max_delay, "area": area, "merit": merit, "read_delay_feasible": read_delay_feasible, "write_delay_feasible": write_delay_feasible}
+            result['read_delay_limit'] = read_limit
+            result['write_delay_limit'] = write_limit
+            if baseline_read is not None:
+                result['baseline_read_delay'] = baseline_read
             result['driver_sizes'] = driver_sizes.to_dict()
             result['timing'] = mc_testbench.timing_config.to_dict() if mc_testbench.timing_config else {'source': 'fixed', 't_period': float(mc_testbench.t_period)}
 
