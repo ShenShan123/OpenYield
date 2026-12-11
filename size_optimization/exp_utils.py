@@ -1227,6 +1227,15 @@ def _baseline_read_delay(
     return read_delay
 
 
+class BaselineCalibrationError(ValueError):
+    """The untouched YAML design of an array context could not be simulated."""
+
+
+# Calibration failures by context; ``lru_cache`` does not cache exceptions,
+# so without this every revisit of a broken architecture would re-simulate.
+_FAILED_BASELINES = {}
+
+
 def default_delay_limits(rows, cols, *, choose_mux=False, w_rc=False, corner=None,
                          temperature=None, real_cell_mode=None, read_budget=0.0):
     """Return ``(read_limit, write_limit, baseline_read)`` in seconds for one array context.
@@ -1236,7 +1245,8 @@ def default_delay_limits(rows, cols, *, choose_mux=False, w_rc=False, corner=Non
     temperature, and equivalent mode (one cached simulation per context),
     capped at ``read_budget`` when positive.  The write limit is
     ``metrics.delay.upper[1]`` from global.yaml.  A failed baseline raises
-    ``ValueError`` so an optimizer stops before spending its budget.
+    ``BaselineCalibrationError`` (a ``ValueError``) so an optimizer stops
+    before spending its budget; the failure is cached per context.
     """
     cfg = _load_sram_config_from_yaml()
     gcfg = cfg.global_config
@@ -1245,10 +1255,17 @@ def default_delay_limits(rows, cols, *, choose_mux=False, w_rc=False, corner=Non
     if real_cell_mode is None:
         real_cell_mode = resolve_equivalent(getattr(gcfg, 'equivalent', None)).mode
     _, write_limit = map(float, gcfg.metrics.delay.upper)
-    baseline_read = _baseline_read_delay(
-        int(rows), int(cols), bool(choose_mux), bool(w_rc), corner, float(gcfg.vdd),
-        temperature, int(real_cell_mode), _configuration_stamp(),
-    )
+    context = (int(rows), int(cols), bool(choose_mux), bool(w_rc), corner, float(gcfg.vdd),
+               temperature, int(real_cell_mode), _configuration_stamp())
+    if context in _FAILED_BASELINES:
+        raise BaselineCalibrationError(_FAILED_BASELINES[context])
+    try:
+        baseline_read = _baseline_read_delay(*context)
+    except Exception as exc:
+        message = (f'Baseline read-delay calibration failed for {rows}x{cols} (mux={bool(choose_mux)}, '
+                   f'w_rc={bool(w_rc)}, corner={corner}, T={temperature}, mode={int(real_cell_mode)}): {exc}')
+        _FAILED_BASELINES[context] = message
+        raise BaselineCalibrationError(message) from exc
     read_limit = baseline_read * _DEFAULT_READ_DELAY_MARGIN
     if read_budget and float(read_budget) > 0:
         read_limit = min(read_limit, float(read_budget))

@@ -38,6 +38,8 @@ from size_optimization.exp_utils import (
     seed_set, create_directories, ModifiedSRAMParameterSpace, get_params_from_yaml,
     CompositeSRAMParameterSpace, apply_params_to_sram_config,
     PERIPHERAL_ALL_KEYS, get_composite_initial_params,
+    BaselineCalibrationError, BestTracker, constraint_violation, default_delay_limits,
+    delay_slacks, search_merit,
 )
 from utils import estimate_total_area, estimate_bitcell_area, estimate_array_area, estimate_scaled_array_area
 
@@ -389,7 +391,15 @@ def evaluate_sram_with_config(params, num_rows, num_cols, num_arrays, timeout=12
             enable_mc=False,
         )
 
-        
+        # Delay limits for this array context: 1.20x the cached nominal read of the
+        # untouched YAML design (capped at low_read) and global.yaml's write limit.
+        # They apply to the simulated array delays, before the chip-select and mux
+        # adders below. A failed calibration raises BaselineCalibrationError.
+        read_limit, write_limit, baseline_read = default_delay_limits(
+            num_rows, num_cols, choose_mux=False, w_rc=True, corner=corner,
+            temperature=temperature, real_cell_mode=real_cell_mode,
+            read_budget=getattr(mc_testbench.timing_config, "low_read", 0),
+        )
 
         try:
             # Run simulation directly
@@ -492,9 +502,10 @@ def evaluate_sram_with_config(params, num_rows, num_cols, num_arrays, timeout=12
 
             max_power = max(read_power, write_power)
 
-            # If any delay equals -1, treat this evaluation as invalid and discard the solution
-            # 如果任一延迟为 -1，则视为无效评估并舍弃该解
-            if (read_delay == -1) or (write_delay == -1):
+            # A failed or non-physical simulated delay invalidates the evaluation
+            # (checked before the adders, which would hide a -1 sentinel)
+            # 仿真延迟无效（如 -1）时舍弃该解
+            if not (np.isfinite(raw_read_delay) and np.isfinite(raw_write_delay)) or raw_read_delay <= 0 or raw_write_delay <= 0:
                 print("Invalid delay detected (read/write = -1). Discarding this solution.")
                 print("检测到无效延迟（读/写为 -1）。舍弃该解。")
                 # 4目标惩罚值 (all minimized): [-SNM=0, power=10W, area=1e-3m², delay=10µs]
@@ -502,8 +513,10 @@ def evaluate_sram_with_config(params, num_rows, num_cols, num_arrays, timeout=12
                 constraints = [1.0, 1.0]  # Constraint violation
                 return objectives, constraints, None, False
 
-            read_delay_feasible = True
-            write_delay_feasible = True
+            delay_slack = delay_slacks(raw_read_delay, raw_write_delay, read_limit, write_limit)
+            constraints = [max(0.0, slack) for slack in delay_slack]
+            read_delay_feasible = raw_read_delay <= read_limit
+            write_delay_feasible = raw_write_delay <= write_limit
 
             # Calculate FoM (Figure of Merit)
             # 计算FoM（品质因数）
@@ -546,6 +559,15 @@ def evaluate_sram_with_config(params, num_rows, num_cols, num_arrays, timeout=12
                     "num_cols": num_cols,
                     "capacity": num_rows * num_cols,
                     "aspect_ratio": (num_rows / num_cols) if num_cols else None,
+                    "raw_read_delay": raw_read_delay,
+                    "raw_write_delay": raw_write_delay,
+                    "read_delay_limit": read_limit,
+                    "write_delay_limit": write_limit,
+                    "baseline_read_delay": baseline_read,
+                    "delay_slack": delay_slack,
+                    "constraint_violation": constraint_violation(constraints),
+                    "feasible": constraint_violation(constraints) == 0.0,
+                    "real_cell_mode": real_cell_mode,
                 }
             )
 
@@ -553,12 +575,10 @@ def evaluate_sram_with_config(params, num_rows, num_cols, num_arrays, timeout=12
             print(f"Simulation completed successfully! Time taken: {end_time - start_time:.2f} seconds")
             print(f"仿真成功完成！用时: {end_time - start_time:.2f} 秒")
 
-            constraints = [0, 0]  # Constraint violation
-
             return objectives, constraints, result, True
 
-        
-
+        except BaselineCalibrationError:
+            raise
         except Exception as e:
             print(f"Error occurred during simulation: {str(e)}")
             print(f"仿真过程中发生错误: {str(e)}")
@@ -568,6 +588,8 @@ def evaluate_sram_with_config(params, num_rows, num_cols, num_arrays, timeout=12
             constraints = [1.0, 1.0]  # Constraint violation
             return objectives, constraints, None, False
 
+    except BaselineCalibrationError:
+        raise
     except Exception as e:
         print(f"Error in testbench setup: {str(e)}")
         print(f"测试平台设置错误: {str(e)}")
@@ -1035,6 +1057,8 @@ class TwoStageOptimizer:
         # 局部迭代历史（不污染全局 self.stage2_iteration_history）
         local_history: List[Dict] = []
         stage2_iteration_counter = {"count": 0}
+        # Feasible-first best over every evaluation, whatever the algorithm returns
+        stage2_tracker = BestTracker()
 
         if label is None:
             label = f"r{fixed_config['rows']}_c{fixed_config['cols']}_a{fixed_config['num_arrays']}"
@@ -1080,6 +1104,7 @@ class TwoStageOptimizer:
                 result["num_cols"] = fixed_config["cols"]
                 result["num_arrays"] = fixed_config["num_arrays"]
                 result["merit"] = fom
+            stage2_tracker.offer(params, constraints, result, success)
 
             iteration_num = stage2_iteration_counter["count"]
             stage2_iteration_counter["count"] += 1
@@ -1143,23 +1168,13 @@ class TwoStageOptimizer:
             traceback.print_exc()
             raise
 
-        # 解析结果
-        best_params = ret.get("params") if isinstance(ret, dict) else None
+        # 解析结果：可行优先的最佳评估（与算法自身返回值无关）
+        print(f"Stage 2 {algorithm} {label}: {stage2_tracker.summary()}")
+        best_params = stage2_tracker.params
         if isinstance(best_params, dict):
             best_params = _normalize_model_fields(best_params)
-        best_result = ret.get("result") if isinstance(ret, dict) else None
-        best_fom = ret.get("fom") if isinstance(ret, dict) else None
-        if best_fom is None and best_result:
-            max_power = best_result.get("max_power", 0)
-            total_area = best_result.get("area", 0)
-
-            max_delay = max(best_result.get("read_delay", 0), best_result.get("write_delay", 0))
-            min_snm = best_result.get("min_snm", 0)
-            # Stage 2 FoM: log10(min_snm / (max_power * max_delay))
-            if min_snm > 0 and max_power > 0 and max_delay > 0:
-                best_fom = np.log10(min_snm / (max_power * max_delay))
-            else:
-                best_fom = -10.0
+        best_result = stage2_tracker.result
+        best_fom = stage2_tracker.merit if stage2_tracker.params is not None else None
 
         # 绘制该架构的阶段2帕累托图
         out_dir = Path(current_dir) / "new_result"
@@ -1194,7 +1209,8 @@ class TwoStageOptimizer:
         except Exception as e:
             print(f"Warning: failed to save iteration CSV: {e}")
 
-        return {"best_params": best_params, "best_result": best_result, "best_fom": best_fom, "history": local_history, "label": label, "config": fixed_config}
+        return {"best_params": best_params, "best_result": best_result, "best_fom": best_fom, "history": local_history, "label": label, "config": fixed_config,
+                "best_feasible": stage2_tracker.feasible, "best_constraint_violation": stage2_tracker.violation}
 
     def _build_fixed_joint_vector(self, fixed_params: dict) -> np.ndarray:
         """
@@ -1299,6 +1315,8 @@ class TwoStageOptimizer:
         self.joint_iteration_history = []
         iteration_counter = {"count": 0}
         joint_param_space = JointParameterSpace(self.arch_space, self.param_space)
+        # Feasible-first best over every evaluation; the architecture comes from the result
+        joint_tracker = BestTracker()
 
         # 统一起始点：所有算法从相同初始配置出发，确保 FoM 可比
         # Unified starting point for all algorithms to ensure FoM comparability
@@ -1333,16 +1351,22 @@ class TwoStageOptimizer:
 
             rows, cols, num_arrays, params, array_capacity, row_idx, col_idx = decoded
             timeout = self._calculate_timeout(rows, cols)
-            objectives, constraints, result, success = evaluate_sram_with_config(
-                params,
-                rows,
-                cols,
-                num_arrays,
-                timeout=timeout,
-                stage_label=f"joint/{algorithm}",
-                iteration_index=iteration_num,
-                gen_unused_cells=self.gen_unused_cells,
-            )
+            try:
+                objectives, constraints, result, success = evaluate_sram_with_config(
+                    params,
+                    rows,
+                    cols,
+                    num_arrays,
+                    timeout=timeout,
+                    stage_label=f"joint/{algorithm}",
+                    iteration_index=iteration_num,
+                    gen_unused_cells=self.gen_unused_cells,
+                )
+            except BaselineCalibrationError as exc:
+                # An architecture whose untouched design cannot be simulated has no
+                # delay limit; score it as a failed evaluation (cached, no re-simulation).
+                print(f"Skipping {rows}x{cols}: {exc}")
+                objectives, constraints, result, success = [0.0, 10.0, 5e-6, 5e-8], [1.0, 1.0], None, False
             fom = -1e9
             if success and result:
                 total_power = result["max_power"]
@@ -1359,6 +1383,7 @@ class TwoStageOptimizer:
                 result["num_rows"] = rows
                 result["num_cols"] = cols
                 result["num_arrays"] = num_arrays
+            joint_tracker.offer(dict(params, rows=rows, cols=cols), constraints, result, success)
 
             record = self._build_iteration_record(
                 iteration_num, params, result, success, objectives, constraints, rows, cols, num_arrays,
@@ -1371,7 +1396,25 @@ class TwoStageOptimizer:
 
         def joint_eval_fn(x):
             fom, objectives, constraints, result, success, config, params = _evaluate_joint(x)
-            return fom, {"config": config, "params": params, "result": result, "success": success}
+            value = search_merit(success, result, constraints) if config is not None else fom
+            return value, {"config": config, "params": params, "result": result, "success": success}
+
+        def _joint_best():
+            """Feasible-first best evaluation with the architecture it was simulated at."""
+            print(f"Joint {algorithm}: {joint_tracker.summary()}")
+            if joint_tracker.params is None:
+                return {"best_config": None, "best_params": None, "best_fom": None, "best_result": None,
+                        "best_feasible": False, "best_constraint_violation": None}
+            result = joint_tracker.result
+            rows, cols, num_arrays = result["num_rows"], result["num_cols"], result["num_arrays"]
+            return {
+                "best_config": {"rows": rows, "cols": cols, "num_arrays": num_arrays, "array_capacity": rows * cols},
+                "best_params": _normalize_model_fields(joint_tracker.params),
+                "best_fom": joint_tracker.merit,
+                "best_result": result,
+                "best_feasible": joint_tracker.feasible,
+                "best_constraint_violation": joint_tracker.violation,
+            }
 
         def joint_eval_backend(x):
             fom, objectives, constraints, result, success, config, params = _evaluate_joint(x)
@@ -1395,26 +1438,11 @@ class TwoStageOptimizer:
             initial_solution = self._build_fixed_joint_vector(FIXED_INITIAL_PARAMS)
 
             sa_optimizer = SAOptimizer(evaluation_function=joint_eval_fn, bounds=bounds, maximize=True)
-            best_solution, best_fom, best_result = sa_optimizer.optimize_continuous(
+            sa_optimizer.optimize_continuous(
                 initial_solution, max_iter=max_iter, arch_dims=2, arch_sigma=0.35
             )
 
-            best_config = None
-            best_params = None
-            decoded_best = self._decode_joint_vector(best_solution)
-            if decoded_best is not None:
-                rows, cols, num_arrays, params, array_capacity, row_idx, col_idx = decoded_best
-                best_config = {"rows": rows, "cols": cols, "num_arrays": num_arrays, "array_capacity": array_capacity}
-                best_params = _normalize_model_fields(params)
-
-            self.joint_results = {
-                "best_config": best_config,
-                "best_params": best_params,
-                "best_fom": best_fom,
-                "best_result": best_result,
-                "history": sa_optimizer.history,
-                "algorithm": algorithm,
-            }
+            self.joint_results = dict(_joint_best(), history=sa_optimizer.history, algorithm=algorithm)
             return self.joint_results
 
         # 非 SA 算法：预评估固定起始点为 iter 0，再由算法从 iter 1 开始自主探索
@@ -1471,65 +1499,10 @@ class TwoStageOptimizer:
         else:
             raise ValueError(f"Unsupported algorithm: {algorithm}")
 
-        # Parse results - handle both single-objective and multi-objective return formats
-        if isinstance(ret, dict) and ret.get('is_multiobjective') and ret.get('pareto_solutions'):
-            # Multi-objective algorithms (MOEAD / NSGA-II) return Pareto solutions
-            best_fom = -1e9
-            best_params = None
-            best_result = None
-            for sol in ret['pareto_solutions']:
-                # Try nested result dict (MOEAD format)
-                r = sol.get('result')
-                if r is None:
-                    # NSGA-II flat format: build result from top-level keys
-                    r = {
-                        'min_snm': sol.get('min_snm', 0),
-                        'max_power': sol.get('max_power', 0),
-                        'area': sol.get('area', 0),
-                        'max_delay': sol.get('max_delay', 0),
-                        'read_delay': sol.get('max_delay', 0),
-                        'write_delay': sol.get('max_delay', 0),
-                    }
-                min_snm = r.get('min_snm', 0)
-                max_power = r.get('max_power', 0)
-                area = r.get('area', 0)
-                max_delay = max(r.get('read_delay', 0), r.get('write_delay', 0))
-                if min_snm > 0 and max_power > 0 and area > 0 and max_delay > 0:
-                    fom_val = np.log10(min_snm / (max_power * np.sqrt(area) * max_delay))
-                    if fom_val > best_fom:
-                        best_fom = fom_val
-                        best_result = r
-                        best_params = sol.get('params')
-                        if best_params is None:
-                            # NSGA-II flat format: build params from top-level keys
-                            best_params = {k: sol.get(k) for k in ['rows', 'cols', 'pu_width', 'pd_width', 'pg_width', 'length', 'pd_model_name', 'pg_model_name', 'pd_model', 'pg_model', 'nmos_model_name', 'pmos_model_name']}
-            if best_fom <= -1e9:
-                best_fom = None
-        else:
-            # Single-objective algorithms return params/merit/result directly
-            best_params = ret.get("params") if isinstance(ret, dict) else None
-            best_result = ret.get("result") if isinstance(ret, dict) else None
-            best_fom = ret.get("merit") if isinstance(ret, dict) else None
-
-        if isinstance(best_params, dict):
-            best_params = _normalize_model_fields(best_params)
-
-        best_config = None
-        if isinstance(best_params, dict) and ("rows" in best_params) and ("cols" in best_params):
-            rows = best_params["rows"]
-            cols = best_params["cols"]
-            array_capacity = rows * cols
-            if self.arch_space.total_bits % array_capacity == 0:
-                num_arrays = self.arch_space.total_bits // array_capacity
-                best_config = {"rows": rows, "cols": cols, "num_arrays": num_arrays, "array_capacity": array_capacity}
-
-        self.joint_results = {
-            "best_config": best_config,
-            "best_params": best_params,
-            "best_fom": best_fom,
-            "best_result": best_result,
-            "algorithm": algorithm,
-        }
+        # The best is the feasible-first evaluation the wrapper recorded, with the
+        # architecture it was simulated at; MO methods' Pareto sets and seeded
+        # baselines without rows/cols cannot misreport it.
+        self.joint_results = dict(_joint_best(), algorithm=algorithm)
         return self.joint_results
 
     def _compute_pareto_frontier(self, points: List[Tuple[float, float]]) -> List[Tuple[float, float]]:
