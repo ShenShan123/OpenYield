@@ -35,7 +35,7 @@ Every circuit-backed evaluation checks two delay limits. Read delay must stay wi
 
 Single-objective searches rank candidates by `merit - 10 * constraint_violation`, and a failed simulation scores -100. Each search returns its best feasible design, or the least-violating design when none is feasible; the returned `merit` is the raw FoM. NSGA-II uses constrained domination, MOEA/D replaces neighbours feasibility-first, and MOBO weights expected hypervolume improvement by a feasibility model. Their Pareto sets hold only feasible designs when any exist.
 
-The read baseline is the compiler's default cell (pull-down 205 nm, length 50 nm), which lies outside the search ranges in `config_sram.yaml` (pull-down at most 135 nm, length at least 70 nm). Few searched designs therefore meet both limits: in our real-Xyce checks, 1 of 28 successful search candidates was feasible, and the returned design was usually the starting design or the least-violating candidate.
+The read baseline and the `experiment.py` starting point use the compiler's default cell (pull-down 205 nm, length 50 nm), which lies outside the search ranges in `config_sram.yaml` (pull-down at most 135 nm, length at least 70 nm). In our real-Xyce checks, 1 of 28 successful search candidates met both limits. At 32x1, 10 of 11 missed the read limit; at 16x16 to 32x32, all 17 missed the 100 ps write limit. The returned design was then the starting design or the least-violating candidate.
 
 Many sampled transistor sizes fail in simulation: the write does not finish inside the clock window, precharge overlaps the access, or Xyce aborts. These count as failed evaluations; the search continues.
 
