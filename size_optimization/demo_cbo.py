@@ -2,7 +2,7 @@
 SRAM Circuit Optimization using Constrained Bayesian Optimization
 使用约束贝叶斯优化的SRAM电路优化
 
-This file implements a three-objective constrained Bayesian optimization algorithm 
+This file implements a three-objective constrained Bayesian optimization algorithm
 for SRAM parameter optimization.
 该文件实现了用于SRAM参数优化的三目标约束贝叶斯优化算法。
 """
@@ -153,7 +153,7 @@ class ConstrainedBayesianOptimizer:
                 initial_result['read']['delay'],
                 initial_result['write']['delay']
             )
-            
+
             # Calculate area using initial parameters
             # 使用初始参数计算面积
             if initial_params:
@@ -474,14 +474,14 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=400):  # 统一�
     # Define initial parameters (bitcell + peripheral circuits from YAML)
     # 定义初始参数（从YAML获取bitcell + 外围电路参数）
     initial_params = get_composite_initial_params()
-    
+
     print("Running initial point simulation to get baseline performance...")
     print("运行初始点仿真以获得基准性能...")
-    
+
     # Evaluate initial parameters using selected backend
     # 使用选定评估后端评估初始参数
     objectives, constraints, initial_result, success = eval_fn(initial_params)
-    
+
     if not success:
         print("Warning: Initial point simulation failed, using default values as initial point")
         print("警告：初始点仿真失败，使用默认值作为初始点")
@@ -531,7 +531,7 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=400):  # 统一�
             print(f"最小SNM: {optimizer.best_result['min_snm']:.6f}")
             print(f"最大功耗: {optimizer.best_result['max_power']:.6e}")
             print(f"面积: {optimizer.best_result['area']*1e12:.2f} µm²")
-        
+
         # Return result
         # 返回结果
         ret = {

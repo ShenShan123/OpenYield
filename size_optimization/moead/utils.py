@@ -68,7 +68,7 @@ def cpt_tchbycheff(moead, idx, individual):
     max_val = -1e10
     ri = moead.W[idx]
     F_X = individual.objectives
-    
+
     for i in range(moead.problem.num_of_objectives):
         # 归一化：除以各目标的动态范围 (Z_max - Z)
         scale = moead.Z_max[i] - moead.Z[i]
@@ -86,7 +86,7 @@ def update_BTX(moead, P_B, new_individual):
         old_individual = moead.Pop[j]
         d_old = cpt_tchbycheff(moead, j, old_individual)
         d_new = cpt_tchbycheff(moead, j, new_individual)
-        
+
         if d_new < d_old:
             moead.Pop[j].features = new_individual.features[:]
             moead.Pop[j].objectives = new_individual.objectives[:]
@@ -109,14 +109,14 @@ def init_EP(moead):
     for pi in range(moead.Pop_size):
         individual = moead.Pop[pi]
         is_pareto = True
-        
+
         for ppi in range(moead.Pop_size):
             if pi != ppi:
                 other_individual = moead.Pop[ppi]
                 if is_dominate(other_individual.objectives, individual.objectives):
                     is_pareto = False
                     break
-        
+
         if is_pareto:
             moead.EP_X_ID.append(pi)
             moead.EP_X_FV.append(individual.objectives[:])
@@ -133,24 +133,24 @@ def update_EP_By_ID(moead, id, objectives):
 def update_EP_By_Individual(moead, id_new, new_individual):
     """根据新个体更新Pareto前沿"""
     objectives_new = new_individual.objectives
-    
+
     # 检查是否被现有EP中的解支配
     dominated_by_ep = False
     for ep_obj in moead.EP_X_FV:
         if is_dominate(ep_obj, objectives_new):
             dominated_by_ep = True
             break
-    
+
     if dominated_by_ep:
         return
-    
+
     # 检查目标值距离(避免重复解)
     epsilon = 0.001
     for ep_obj in moead.EP_X_FV:
         dist = sum((ep_obj[i] - objectives_new[i])**2 for i in range(len(ep_obj)))**0.5
         if dist < epsilon:
             return
-    
+
     # 删除被新解支配的EP中的解
     new_EP_X_ID = []
     new_EP_X_FV = []
@@ -158,10 +158,10 @@ def update_EP_By_Individual(moead, id_new, new_individual):
         if not is_dominate(objectives_new, moead.EP_X_FV[i]):
             new_EP_X_ID.append(moead.EP_X_ID[i])
             new_EP_X_FV.append(moead.EP_X_FV[i])
-    
+
     moead.EP_X_ID = new_EP_X_ID
     moead.EP_X_FV = new_EP_X_FV
-    
+
     # 添加新解到EP
     moead.EP_X_ID.append(id_new)
     moead.EP_X_FV.append(objectives_new[:])
@@ -171,7 +171,7 @@ def Creat_Pop(moead):
     """创建初始种群"""
     Pop = []
     print(f'生成初始种群: {moead.Pop_size}个个体...')
-    
+
     for i in range(moead.Pop_size):
         individual = moead.problem.generate_individual()
         if i == 0:
@@ -183,10 +183,10 @@ def Creat_Pop(moead):
                 individual.features[1] = 0
         moead.problem.calculate_objectives(individual)
         Pop.append(individual)
-        
+
         if (i + 1) % 100 == 0:
             print(f'  已生成 {i + 1}/{moead.Pop_size}')
-    
+
     moead.Pop = Pop
     print('初始种群生成完成')
     return Pop

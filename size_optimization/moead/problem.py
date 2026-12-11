@@ -16,7 +16,7 @@ class Problem:
         self.variables_type = variables_type if not same_range else [variables_type[0]] * num_of_variables
         self.default_features = default_features
         self._first_individual = True
-        
+
         if same_range:
             for _ in range(num_of_variables):
                 self.variables_range.append(variables_range[0])

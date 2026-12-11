@@ -44,7 +44,7 @@ class PSOOptimizer:
         self.parameter_space = parameter_space
         self.bounds = parameter_space.bounds
         self.dim = self.bounds.shape[1]
-        self.num_objectives = num_objectives 
+        self.num_objectives = num_objectives
         self.num_constraints = num_constraints
         # Optional external evaluation function (e.g., Stage 2)
         # 可选的外部评估函数（例如第二阶段评估）
@@ -98,7 +98,7 @@ class PSOOptimizer:
                     initial_result['read_delay'],
                     initial_result['write_delay']
                 )
-            
+
             # Calculate area using initial parameters
             # 使用初始参数计算面积
             if initial_params:
@@ -299,7 +299,7 @@ class PSOOptimizer:
 
         print("\n===== PSO optimization completed =====")
         print("\n===== PSO优化完成 =====")
-        
+
         # Return best result
         # 返回最佳结果
         if best_merit != float('-inf'):
@@ -344,17 +344,17 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None):  # 添加
     # Define initial parameters (bitcell + peripheral circuits from YAML)
     # 定义初始参数（从YAML获取bitcell + 外围电路参数）
     initial_params = get_composite_initial_params()
-    
+
     print("Running initial point simulation to get baseline performance...")
     print("运行初始点仿真以获得基准性能...")
-    
+
     # Evaluate initial parameters
     # 评估初始参数
     if external_eval_fn is not None:
         objectives, constraints, initial_result, success = external_eval_fn(initial_params)
     else:
         objectives, constraints, initial_result, success = evaluate_sram(initial_params)
-    
+
     if not success:
         print("Warning: Initial point simulation failed, using default values as initial point")
         print("警告：初始点仿真失败，使用默认值作为初始点")

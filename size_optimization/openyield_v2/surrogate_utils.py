@@ -196,18 +196,18 @@ class DataLoader:
         if self.filter_positive_targets:
             df = df[(df[self.targets] > 0).all(axis=1)]
 
-        # 提取 
+        # 提取
         df = df.dropna(subset=required_cols).copy()
         y_df = df[self.targets].copy()
 
         # 5. 提取并转换特征 X
         # preprocessor.fit_transform 会自动完成分类变量的 One-Hot 编码，并将结果转为 numpy 数组
         X_array = self.preprocessor.fit_transform(df)
-        
+
         # 获取转换后的特征名称（方便调试和后续的特征重要性分析）
         cat_feature_names = self.preprocessor.named_transformers_['cat'].get_feature_names_out(self.cat_features) if self.cat_features else []
         self.feature_names_out = self.num_features + list(cat_feature_names)
-        
+
         # 将 X 转回 DataFrame 以保持可读性，或者直接输出 float32 的 numpy 数组供模型使用
         X_df = pd.DataFrame(X_array, columns=self.feature_names_out, index=df.index).astype(np.float32)
 
@@ -236,23 +236,23 @@ class TabPFNSurrogate:
     """
     TabPFN 代理模型封装器
     """
-    def __init__(self, 
-                 device: str = 'cpu', 
-                 n_estimators: int = 1, 
-                 shared_regressor = None,     
-                 scaler = None,               
-                 seed: int = 42):             
-        
+    def __init__(self,
+                 device: str = 'cpu',
+                 n_estimators: int = 1,
+                 shared_regressor = None,
+                 scaler = None,
+                 seed: int = 42):
+
         self.device = device
         self.scaler = scaler if scaler is not None else StandardScaler()
         self.seed = seed
-        self.original_dim = None 
+        self.original_dim = None
         self.padding_dim = None
         self._new_engine_api = (
             "feature_schema"
             in inspect.signature(InferenceEngineBatchedNoPreprocessing).parameters
         )
-        
+
         if shared_regressor:
             self._regressor = shared_regressor
         else:
@@ -296,15 +296,15 @@ class TabPFNSurrogate:
         y = y.ravel()
         self.original_dim = X.shape[1]
         self.padding_dim = compute_padding_dim(self.original_dim)
-        
+
         # 1. 数据标准化与维度填充
         X_scaled_real = self.scaler.fit_transform(X)
         X_padded = self._pad_features(X_scaled_real, is_tensor=False)
-        
+
         # 2. 调用库函数构建索引
         self._regressor.fit(X_padded, y)
         self.is_fitted = True
-        
+
         # 3. 提取归一化参数 (用于反标准化预测结果)
         if hasattr(self._regressor, 'y_train_mean_'):
             self.y_mean = self._regressor.y_train_mean_
@@ -317,12 +317,12 @@ class TabPFNSurrogate:
         self.X_ctx = torch.tensor(X_padded, dtype=torch.float32, device=self.device).unsqueeze(0)
         y_normalized = (y - self.y_mean) / self.y_std
         self.y_ctx = torch.tensor(y_normalized, dtype=torch.float32, device=self.device).unsqueeze(0)
-        
+
         # 5. 提取内部模型配置
         self.models = self._regressor.models_
 
         for model in self.models:
-            model.eval()  
+            model.eval()
             for param in model.parameters():
                 param.requires_grad = False
 
@@ -370,22 +370,22 @@ class TabPFNSurrogate:
                 dtype_byte_size=4,
                 save_peak_mem=False,
             )
-    
+
     def _forward_pass(self, X_input: torch.Tensor, requires_grad: bool = False, return_std: bool = False):
         """
         可微分的前向传播函数。
-        
+
         Args:
             X_input: 输入 Tensor (标准化后的)。
             requires_grad: 是否需要保留梯度计算图 (优化时为 True)。
             return_std :是否需要返回标准差
-            
+
         Returns:
             预测的物理量值 (Tensor)。
         """
         if not self.is_fitted:
             raise RuntimeError("Model not fitted.")
-        
+
         # 自动填充维度
         if X_input.shape[1] == self.original_dim:
             X_tensor_padded = self._pad_features(X_input, is_tensor=True)
@@ -405,14 +405,14 @@ class TabPFNSurrogate:
         iterator = self.engine.iter_outputs(**engine_args)
         all_logits = [out[0] for out in iterator]
         avg_logits = torch.mean(torch.stack(all_logits, dim=0), dim=0)
-        
+
         # 将 Transformer 输出的 Logits 映射回真实物理值 (期望值计算)
         borders = self._regressor.znorm_space_bardist_.borders.to(self.device)
         probs = torch.softmax(avg_logits, dim=-1)
-        
+
         # 计算分布的中心点
         centers = (borders[:-1] + borders[1:]) / 2 if borders.shape[0] == probs.shape[-1] + 1 else borders
-            
+
         pred_norm = torch.sum(probs * centers, dim=-1)
 
         # 反标准化： Norm -> Real Value
@@ -423,7 +423,7 @@ class TabPFNSurrogate:
             var_norm = torch.sum(probs * (centers - pred_norm.unsqueeze(-1))**2, dim=-1)
             # 反标准化：预测值和标准差
             pred_real = pred_norm * self.y_std + self.y_mean
-            std_real = torch.sqrt(var_norm) * self.y_std 
+            std_real = torch.sqrt(var_norm) * self.y_std
             return pred_real.squeeze(0), std_real.squeeze(0)
         else:
             pred_real = pred_norm * self.y_std + self.y_mean
@@ -433,13 +433,13 @@ class TabPFNSurrogate:
         """标准的 sklearn 风格预测接口 (仅用于评估，不支持梯度)。"""
         preds = []
         stds = []
-        
+
         with torch.no_grad():
             X_scaled = self.scaler.transform(X_input)
             for i in range(0, len(X_scaled), batch_size):
                 X_batch = X_scaled[i:i + batch_size]
                 X_tensor = torch.tensor(X_batch, dtype=torch.float32, device=self.device)
-                
+
                 if return_std:
                     pred_batch, std_batch = self._forward_pass(X_tensor, requires_grad=False, return_std=True)
                     preds.append(pred_batch.cpu().numpy().flatten())
@@ -448,11 +448,11 @@ class TabPFNSurrogate:
                     pred_batch = self._forward_pass(X_tensor, requires_grad=False, return_std=False)
                     preds.append(pred_batch.cpu().numpy().flatten())
                 torch.cuda.empty_cache()
-                
+
         if return_std:
             return np.concatenate(preds), np.concatenate(stds)
         return np.concatenate(preds)
-    
+
     def predict_tensor(self, X_input_tensor: torch.Tensor):
         """
         专门为梯度优化设计的纯 PyTorch 预测接口。
@@ -460,15 +460,15 @@ class TabPFNSurrogate:
         """
         if not self.is_fitted:
             raise RuntimeError("Model not fitted.")
-        
+
         # 1. 使用 PyTorch 实现 StandardScaler 的标准化（保留梯度）
         # 将 sklearn scaler 的参数转为 Tensor
         mean = torch.tensor(self.scaler.mean_, dtype=torch.float32, device=self.device)
         scale = torch.tensor(self.scaler.scale_, dtype=torch.float32, device=self.device)
-        
+
         # 纯 Tensor 操作，梯度流不会断
         X_scaled_tensor = (X_input_tensor - mean) / scale
-        
+
         # 2. 调用前向传播
         pred_real = self._forward_pass(X_scaled_tensor, requires_grad=True, return_std=False)
         return pred_real
@@ -485,8 +485,8 @@ class MultiTargetSurrogateManager:
         self.target_names = target_names
         self.device = device
         self.padding_dim = padding_dim
-        self.scalers_dict = scalers_dict or {} 
-        self.models = {}   
+        self.scalers_dict = scalers_dict or {}
+        self.models = {}
         self.shared_regressor = TabPFNRegressor(device=device, n_estimators=1, ignore_pretraining_limits=True)
         # One query means predicting all raw targets for one candidate design.
         # This counter is shared by EA, BO and the proposed method.
@@ -497,17 +497,17 @@ class MultiTargetSurrogateManager:
         for target in self.target_names:
             print(f"  -> Training surrogate for target: [{target}]")
             y_vals = y_train_df[target].values.ravel()
-            
+
             specific_scaler = self.scalers_dict.get(target, StandardScaler())
-            
+
             model = TabPFNSurrogate(
-                device=self.device, 
+                device=self.device,
                 shared_regressor=self.shared_regressor,
-                scaler=specific_scaler 
+                scaler=specific_scaler
             )
             model.fit(X_train, y_vals)
             self.models[target] = model
-            
+
     def predict(self, X_input, return_std=False):
         """批量预测接口，支持返回标准差"""
         self.query_count += int(len(X_input))
@@ -520,7 +520,7 @@ class MultiTargetSurrogateManager:
             else:
                 # 默认只返回 pred
                 predictions[target] = model.predict(X_input, return_std=False)
-        
+
         if return_std:
             return predictions, stds
         return predictions

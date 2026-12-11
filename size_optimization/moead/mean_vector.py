@@ -9,7 +9,7 @@ import os
 
 class Mean_vector:
     """生成多目标优化的权重向量"""
-    
+
     def __init__(self, H=99, m=2, path='out.csv'):
         """
         H: 分割数,对于2目标会生成H+1个权重向量
@@ -42,15 +42,15 @@ class Mean_vector:
         H = self.H
         m = self.m
         sequence = []
-        
+
         for ii in range(H):
             sequence.append(0)
         for jj in range(m - 1):
             sequence.append(1)
-        
+
         ws = []
         pe_seq = self.perm(sequence)
-        
+
         for sq in pe_seq:
             s = -1
             weight = []
@@ -63,10 +63,10 @@ class Mean_vector:
             nw = H + m - 1 - s
             nw = (nw - 1) / H
             weight.append(nw)
-            
+
             if weight not in ws:
                 ws.append(weight)
-        
+
         return ws
 
     def save_mv_to_file(self, mv):
@@ -75,7 +75,7 @@ class Mean_vector:
         dir_path = os.path.dirname(self.path)
         if dir_path and not os.path.exists(dir_path):
             os.makedirs(dir_path)
-        
+
         f = np.array(mv, dtype=np.float64)
         np.savetxt(fname=self.path, X=f, delimiter=',', fmt='%.6f')
         print(f'权重向量已保存到: {self.path}')

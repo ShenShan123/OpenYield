@@ -123,44 +123,44 @@ class SRAMCircuitEnv(gym.Env):
         """Reset environment"""
         super().reset(seed=seed)
         self.current_step = 0
-        
+
         # Random initial parameters
         # 随机初始参数
         self.current_params = np.random.uniform(0, 1, size=self.dim)
-        
+
         # Initial state includes current parameters plus some context
         # 初始状态包括当前参数加一些上下文
         state = np.concatenate([
             self.current_params,
             [0.0, 0.0, 0.0]  # Merit, constraint violation, step progress
         ])
-        
+
         return state.astype(np.float32), {}
 
     def step(self, action):
         """Take a step in the environment"""
         self.current_step += 1
-        
+
         # Apply action to modify parameters
         # 应用动作修改参数
         action = np.clip(action, -1.0, 1.0)
         self.current_params = np.clip(self.current_params + action * 0.1, 0, 1)
-        
+
         # Evaluate parameters (simplified for RL environment)
         # 评估参数（为RL环境简化）
         reward = np.random.random() - 0.5  # Simplified reward
-        
+
         # Check if done
         # 检查是否结束
         done = self.current_step >= self.max_steps
-        
+
         # Next state
         # 下一个状态
         state = np.concatenate([
             self.current_params,
             [reward, 0.0, self.current_step / self.max_steps]
         ])
-        
+
         return state.astype(np.float32), reward, done, False, {}
 
 
@@ -172,11 +172,11 @@ class SRAM_BORL:
 
     def __init__(self, env, parameter_space, objective_function,
                  save_dir='results', hidden_dim=64, lr=3e-4, betas=(0.9, 0.999),
-                 gamma=0.99, K_epochs=10, eps_clip=0.2, 
+                 gamma=0.99, K_epochs=10, eps_clip=0.2,
                  initial_result=None, initial_params=None):
         """
         Initialize SRAM_BORL optimizer
-        初始化SRAM_BORL优化器 
+        初始化SRAM_BORL优化器
         """
         self.env = env
         self.parameter_space = parameter_space
@@ -252,9 +252,9 @@ class SRAM_BORL:
                     initial_result['read_delay'],
                     initial_result['write_delay']
                 )
-            
+
             initial_area = estimate_scaled_total_area(initial_params)
-            
+
             self.initial_merit = np.log10(initial_min_snm / (initial_max_power * np.sqrt(initial_area) * initial_max_delay))
             print(f"Initial Merit: {self.initial_merit:.6e}")
 
@@ -414,25 +414,25 @@ class SRAM_BORL:
                     Y_train_pred = np.array(self.Y_data)
                     if len(Y_train_pred) == 0:
                         return np.ones(X.shape[0])
-                    
+
                     f_max = np.max(Y_train_pred)
                     mu, sigma = gp.predict(X, return_std=True)
-                    
+
                     # Denormalize predictions
                     # 反归一化预测
                     mu = mu * Y_std + Y_mean
                     sigma = sigma * Y_std
-                    
+
                     # Keep sigma as 1D array to match ei dimensions
                     # 保持sigma为1D数组以匹配ei的维度
                     sigma = sigma.flatten()
-                    
+
                     with np.errstate(divide='warn'):
                         imp = mu - f_max - xi
                         Z = imp / sigma
                         ei = imp * norm.cdf(Z) + sigma * norm.pdf(Z)
                         ei[sigma == 0.0] = 0.0
-                    
+
                     return ei.flatten()
 
                 # Generate candidate points and select best
@@ -608,11 +608,11 @@ class SRAM_BORL:
 
 
 # Main function to run the RoSE-Opt algorithm for SRAM optimization
-# 运行RoSE-Opt算法进行SRAM优化的主函数 
+# 运行RoSE-Opt算法进行SRAM优化的主函数
 def main(config_path="config_sram.yaml", problem=None, max_iter=400):  # 统一接口：接受 problem 与 max_iter
     """
     Main function to run RoSE-Opt optimization
-    运行RoSE-Opt优化的主函数 
+    运行RoSE-Opt优化的主函数
 
     Args:
         config_path: 配置文件路径（用于默认参数空间）

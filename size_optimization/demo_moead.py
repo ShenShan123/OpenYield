@@ -23,12 +23,12 @@ if not hasattr(np, 'trapezoid'):
 class Tee:
     def __init__(self, *files):
         self.files = files
-    
+
     def write(self, data):
         for f in self.files:
             f.write(data)
             f.flush()
-    
+
     def flush(self):
         for f in self.files:
             f.flush()
@@ -59,7 +59,7 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None, circuit_mo
     """
     Main function for MOEAD joint optimization
     MOEAD联合优化主函数
-    
+
     Parameters:
         config_path: Path to SRAM configuration file
         problem: Problem object tuple (parameter_space, eval_fn, constraints_fn) from experiment.py
@@ -69,7 +69,7 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None, circuit_mo
                      2 = 等效模型 (Equivalent Model, 使用代理模型, 快但近似)
         h: 权重向量划分数 (控制Pareto前沿解的数量)
         T_size: 邻域大小 (如果为None则根据h自动设置)
-    
+
     Note: This function performs joint optimization of both architecture and transistor parameters
     注意: 此函数同时优化架构参数和晶体管参数
     """
@@ -84,12 +84,12 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None, circuit_mo
     log_dir.mkdir(parents=True, exist_ok=True)
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     log_file = log_dir / f"moead_output_{timestamp}.txt"
-    
+
     # 保存原始stdout并设置Tee输出
     original_stdout = sys.stdout
     log_fileobj = open(log_file, 'w', encoding='utf-8')
     sys.stdout = Tee(original_stdout, log_fileobj)
-    
+
     # MOEAD特定参数
     max_gen = max_iter if max_iter is not None else 800
     if T_size is None:
@@ -102,11 +102,11 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None, circuit_mo
             T_size = 5
         else:
             T_size = 20
-    
+
     # Circuit mode configuration
     # 电路模式配置
     gen_unused_cells = (circuit_mode == 1)
-    
+
     print("=" * 70)
     print("SRAM Joint Multi-Objective Optimization using MOEAD")
     print("SRAM联合多目标优化 - 使用MOEAD算法")
@@ -126,22 +126,22 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None, circuit_mo
         print(f"  模式: 等效模型 (Equivalent Model)")
         print(f"  特点: 代理模型, 快速近似")
 
-    
+
     # Import architecture configuration space from experiment.py
     from size_optimization.experiment import ArchitectureConfigurationSpace, ModifiedSRAMParameterSpace
-    
+
     arch_space = ArchitectureConfigurationSpace()
     param_space = ModifiedSRAMParameterSpace(config_path)
     nmos_choice_count = len(param_space.param_info.get("nmos_model", {}).get("choices", [])) or 1
     pmos_choice_count = len(param_space.param_info.get("pmos_model", {}).get("choices", [])) or 1
-    
+
     print(f"\n联合优化配置:")
     print(f"  架构选择: {len(arch_space.row_choices)} rows × {len(arch_space.column_choices)} cols = {arch_space.get_num_configurations()} 组合")
     print(f"  Row选项: {arch_space.row_choices}")
     print(f"  Column选项: {arch_space.column_choices}")
     print(f"  总容量: {arch_space.total_bits} bits (32KB)")
     print(f"  晶体管参数: 7维连续+离散空间")
-    
+
     # 创建评估缓存,避免同一参数组合重复仿真
     evaluation_cache = {}
     evaluation_counter = {'count': 0, 'total': '?'}  # 评估计数器，先用?占位
@@ -196,7 +196,7 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None, circuit_mo
             if write_header:
                 writer.writeheader()
             writer.writerow({k: record.get(k, "") for k in iteration_csv_fields})
-    
+
     def evaluate_joint(row_idx, col_idx, pu_width_norm, pd_width_norm, pg_width_norm, length_norm,
                        pd_model_idx, pg_model_idx, pmos_model_idx):
         """
@@ -217,7 +217,7 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None, circuit_mo
             pmos_model_idx    # pmos_model[pu] 索引
         ], dtype=torch.float32)
         params = param_space.convert_params(x_norm, categorical_indices=True)
-        
+
         # convert_params已经返回了所有需要的参数
         pu_width = params['pu_width']
         pd_width = params['pd_width']
@@ -226,16 +226,16 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None, circuit_mo
         pd_model_name = params['pd_model_name']
         pg_model_name = params['pg_model_name']
         pmos_model_name = params['pmos_model_name']
-        
+
         # 解码架构参数
         rows = arch_space.row_choices[int(row_idx)]
         cols = arch_space.column_choices[int(col_idx)]
         array_capacity = rows * cols
         num_arrays = arch_space.total_bits // array_capacity
-        
+
         # 调用实际评估
         from size_optimization.experiment import evaluate_sram_with_config
-        
+
         params_dict = dict(_peripheral_defaults)
         params_dict.update({
             'pu_width': pu_width,
@@ -246,7 +246,7 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None, circuit_mo
             'pg_model_name': pg_model_name,
             'pmos_model_name': pmos_model_name
         })
-        
+
         objectives, constraints, result, success = evaluate_sram_with_config(
             params_dict,
             num_rows=rows,
@@ -312,10 +312,10 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None, circuit_mo
         _append_iteration_csv(record)
 
         return objectives, constraints, result, success
-    
+
     # Create unified objective function that returns all 4 objectives in one evaluation
     # 创建统一的目标函数，在一次评估中返回所有4个目标值
-    
+
     def evaluate_multi_objectives(row_idx, col_idx, pu_width_norm, pd_width_norm, pg_width_norm, length_norm,
                                   pd_model_idx, pg_model_idx, pmos_model_idx):
         """
@@ -326,30 +326,30 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None, circuit_mo
             row_idx, col_idx, pu_width_norm, pd_width_norm, pg_width_norm, length_norm,
             pd_model_idx, pg_model_idx, pmos_model_idx
         )
-        
+
         if success and result:
             # 从result中提取4个目标值（字段名与experiment.py保持一致）
             min_snm = result.get('min_snm', 0.0)
             max_power = result.get('max_power', 1e-3)  # max_power相当于total_power
             area = result.get('area', 0.0)
             max_delay = result.get('max_delay', 1e-9)  # 直接使用result中的max_delay
-            
+
             # 4个目标 (都是最小化)
             obj1 = -min_snm      # 目标1: 最小化负SNM = 最大化SNM
             obj2 = max_power     # 目标2: 最小化功耗（max_power）
             obj3 = area          # 目标3: 最小化面积
             obj4 = max_delay     # 目标4: 最小化延时（max_delay）
-            
+
             return [obj1, obj2, obj3, obj4]
         else:
             # Penalty values for failed evaluation:
             # [-min_snm, max_power, area, max_delay] all minimized
             # SNM=0(worst), power=1mW(bad >>1-100uW), area=1e-3m2(bad >>1e-8m2), delay=10us(bad >>1-5ns)
             return [0.0, 10.0, 5e-6, 5e-8]
-    
+
     # 使用闭包缓存评估结果，避免同一参数重复评估
     last_eval_params = {'params': None, 'results': None}
-    
+
     def get_objectives_for_params(row_idx, col_idx, pu_width_norm, pd_width_norm, pg_width_norm, length_norm,
                                   pd_model_idx, pg_model_idx, pmos_model_idx):
         """获取或计算9维参数对应的4个目标值（输入为标准化参数）"""
@@ -357,11 +357,11 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None, circuit_mo
             int(row_idx), int(col_idx), pu_width_norm, pd_width_norm, pg_width_norm, length_norm,
             int(pd_model_idx), int(pg_model_idx), int(pmos_model_idx)
         )
-        
+
         # 如果参数相同，直接返回缓存的结果
         if last_eval_params['params'] == params_key:
             return last_eval_params['results']
-        
+
         # 否则重新评估
         results = evaluate_multi_objectives(
             row_idx, col_idx, pu_width_norm, pd_width_norm, pg_width_norm, length_norm,
@@ -370,7 +370,7 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None, circuit_mo
         last_eval_params['params'] = params_key
         last_eval_params['results'] = results
         return results
-    
+
     def f1_snm(row_idx, col_idx, pu_width_norm, pd_width_norm, pg_width_norm, length_norm,
                pd_model_idx, pg_model_idx, pmos_model_idx):
         """目标1: 最小化 -SNM (即最大化SNM)"""
@@ -378,7 +378,7 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None, circuit_mo
             row_idx, col_idx, pu_width_norm, pd_width_norm, pg_width_norm, length_norm,
             pd_model_idx, pg_model_idx, pmos_model_idx
         )[0]
-    
+
     def f2_power(row_idx, col_idx, pu_width_norm, pd_width_norm, pg_width_norm, length_norm,
                  pd_model_idx, pg_model_idx, pmos_model_idx):
         """目标2: 最小化 Power"""
@@ -386,7 +386,7 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None, circuit_mo
             row_idx, col_idx, pu_width_norm, pd_width_norm, pg_width_norm, length_norm,
             pd_model_idx, pg_model_idx, pmos_model_idx
         )[1]
-    
+
     def f3_area(row_idx, col_idx, pu_width_norm, pd_width_norm, pg_width_norm, length_norm,
                 pd_model_idx, pg_model_idx, pmos_model_idx):
         """目标3: 最小化 Area"""
@@ -394,7 +394,7 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None, circuit_mo
             row_idx, col_idx, pu_width_norm, pd_width_norm, pg_width_norm, length_norm,
             pd_model_idx, pg_model_idx, pmos_model_idx
         )[2]
-    
+
     def f4_delay(row_idx, col_idx, pu_width_norm, pd_width_norm, pg_width_norm, length_norm,
                  pd_model_idx, pg_model_idx, pmos_model_idx):
         """目标4: 最小化 Delay"""
@@ -402,11 +402,11 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None, circuit_mo
             row_idx, col_idx, pu_width_norm, pd_width_norm, pg_width_norm, length_norm,
             pd_model_idx, pg_model_idx, pmos_model_idx
         )[3]
-    
+
     # Define parameter ranges for joint optimization (9维输入)
     # 使用[0,1]标准化空间（与SA/PSO/CBO等算法一致），评估时映射到物理范围
     # 2 architecture discrete variables + 4 normalized continuous + 3 discrete model indices
-    
+
     variables_range = [
         (0, len(arch_space.row_choices) - 1),     # row_idx: 0-5 (离散)
         (0, len(arch_space.column_choices) - 1),  # col_idx: 0-5 (离散)
@@ -418,18 +418,18 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None, circuit_mo
         (0, nmos_choice_count - 1),  # pg_model_idx
         (0, pmos_choice_count - 1),  # pmos_model_idx
     ]
-    
+
     # 获取物理参数范围用于输出信息
     physical_bounds = param_space.get_physical_bounds()
     print(f"\n参数空间配置（使用[0,1]标准化，与其他算法一致）:")
-    
+
     # 处理physical_bounds中可能的非数值类型
     try:
         pu_lower, pu_upper = float(physical_bounds[0][0]), float(physical_bounds[0][1])
         pd_lower, pd_upper = float(physical_bounds[1][0]), float(physical_bounds[1][1])
         pg_lower, pg_upper = float(physical_bounds[2][0]), float(physical_bounds[2][1])
         length_lower, length_upper = float(physical_bounds[3][0]), float(physical_bounds[3][1])
-        
+
         print(f"  pu_width: [0,1] → [{pu_lower*1e9:.1f}nm, {pu_upper*1e9:.1f}nm]")
         print(f"  pd_width: [0,1] → [{pd_lower*1e9:.1f}nm, {pd_upper*1e9:.1f}nm]")
         print(f"  pg_width: [0,1] → [{pg_lower*1e9:.1f}nm, {pg_upper*1e9:.1f}nm]")
@@ -441,7 +441,7 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None, circuit_mo
         print(f"  pmos_model: 索引 [0, {len(pmos_models) - 1}] → {pmos_models}")
     except (TypeError, ValueError) as e:
         print(f"  (参数范围获取失败: {e})")
-    
+
     variables_type = ['int', 'int', 'float', 'float', 'float', 'float', 'int', 'int', 'int']
     default_vector, pd_model_idx, pg_model_idx, pmos_model_idx = get_default_transistor_features(
         param_space, split_nmos=True
@@ -459,7 +459,7 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None, circuit_mo
         pg_model_idx,
         pmos_model_idx,
     ]
-    
+
     # 当外部problem提供时, 使用外部参数空间和评估函数(含外围电路参数)
     if _use_external:
         _ext_param_space = _external_problem[0]
@@ -525,7 +525,7 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None, circuit_mo
         same_range=False,
         default_features=default_features
     )
-    
+
     print(f"\n优化问题定义:")
     print(f"  变量数: {moead_problem.num_of_variables}")
     print(f"  目标数: {moead_problem.num_of_objectives}")
@@ -533,7 +533,7 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None, circuit_mo
     print(f"  目标2: 最小化 Power")
     print(f"  目标3: 最小化 Area")
     print(f"  目标4: 最小化 Delay")
-    
+
     # Create MOEAD optimizer
     moead = MOEAD(
         problem=moead_problem,
@@ -542,18 +542,18 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None, circuit_mo
         T_size=T_size,
         name=f'sram_joint_4obj_h{h}'
     )
-    
+
     # 计算种群大小
     # 4目标: Pop_size = C(h+3, 3) = (h+1)×(h+2)×(h+3) / 6
     m = moead_problem.num_of_objectives  # 4个目标
     Pop_size = (h + 1) * (h + 2) * (h + 3) // 6
-    
+
     # 计算预期总评估次数
     # MOEAD评估次数 = 初始种群 + 每代进化
     # = Pop_size + max_gen × Pop_size = Pop_size × (1 + max_gen)
     expected_total = Pop_size * (1 + max_gen)
     evaluation_counter['total'] = expected_total  # 添加total字段供evaluate_once使用
-    
+
     print(f"{'='*70}")
     print(f"MOEAD优化器初始化")
     print(f"问题: sram_joint_4obj_h{h}")
@@ -564,7 +564,7 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None, circuit_mo
     print(f"最大迭代次数: {max_gen}")
     print(f"邻域大小: {T_size}")
     print(f"{'='*70}")
-    
+
     # Run optimization
     print(f"\n开始联合优化...")
     print(f"  初始化中...")
@@ -575,23 +575,23 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None, circuit_mo
     print(f"  预计总评估次数: {expected_total} = {Pop_size} (初始) + {max_gen} × {Pop_size} (进化)")
     print(f"  注意: 联合优化同时搜索架构空间({arch_space.get_num_configurations()}种)和晶体管参数空间")
     print()
-    
+
     moead.run()
-    
+
     # Save results
     output_dir = Path(current_dir) / 'results' / 'moead'
     output_dir.mkdir(parents=True, exist_ok=True)
-    
+
     moead.save_results(str(output_dir / 'pareto_solutions_4obj.txt'))
-    
+
     # Print best solutions
-    states, objectives = moead.get_pareto_front() 
-    
+    states, objectives = moead.get_pareto_front()
+
     print("\n" + "=" * 70)
     print("Pareto前沿最优解 (前5个):")
     print("=" * 70)
     print(f"总评估次数: {len(evaluation_cache)} (已缓存避免重复)")
-    
+
     for i, (state, obj_vals) in enumerate(zip(states[:5], objectives[:5])):
         import torch
         if _use_external:
@@ -606,13 +606,13 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None, circuit_mo
             params = param_space.convert_params(x_norm, categorical_indices=True)
             rows = arch_space.row_choices[int(state[0])]
             cols = arch_space.column_choices[int(state[1])]
-        
+
         # 获取目标值
         if isinstance(obj_vals, (list, tuple, np.ndarray)):
             obj1, obj2, obj3, obj4 = obj_vals[0], obj_vals[1], obj_vals[2], obj_vals[3]
         else:
             obj1, obj2, obj3, obj4 = 0, 0, 0, 0
-        
+
         print(f"\n解 {i+1}:")
         print(f"  架构: {rows}x{cols}")
         print(f"  pu_width: {params['pu_width']*1e9:.2f} nm")
@@ -626,7 +626,7 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None, circuit_mo
         print(f"  Power: {obj2:.6e} W")
         print(f"  Area: {obj3*1e12:.2f} µm²")
         print(f"  Delay: {obj4:.6e} s")
-    
+
     print("\n" + "=" * 70)
     print(f"优化完成! 共找到 {len(states)} 个Pareto最优解")
     print(f"实际评估次数: {evaluation_counter['count']}")
@@ -634,18 +634,18 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None, circuit_mo
     print(f"Pareto解数据已保存到: {output_dir / 'pareto_solutions_4obj.txt'}")
     print(f"完整日志已保存到: {log_file}")
     print("=" * 70)
-    
+
     # 恢复stdout并关闭日志文件
     sys.stdout = original_stdout
     log_fileobj.close()
-    
+
     # 返回Pareto前沿解集（多目标优化原生结果）
     # MOEAD返回多个不同权衡的解，而不是单一"最优"解
     if len(states) > 0 and len(objectives) > 0:
         # 构建所有Pareto解的详细信息
         pareto_solutions = []
         import torch
-        
+
         for idx, (state, obj) in enumerate(zip(states, objectives)):
             if _use_external:
                 # 外部参数空间: state 为全维向量
@@ -675,13 +675,13 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None, circuit_mo
                     state[0], state[1], state[2], state[3],
                     state[4], state[5], state[6], state[7], state[8]
                 )
-            
+
             # 从result中提取实际字段值，确保与experiment.py一致
             min_snm = result.get('min_snm', 0) if result else 0
             max_power = result.get('max_power', 0) if result else 0
             area = result.get('area', 0) if result else 0
             max_delay = result.get('max_delay', 0) if result else 0
-            
+
             pareto_solutions.append({
                 'solution_id': idx + 1,
                 'params': params,
@@ -694,7 +694,7 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None, circuit_mo
                 'result': result,
                 'state': state.tolist() if hasattr(state, 'tolist') else state
             })
-        
+
         experiment_dir = Path(project_root) / "size_optimization" / "experiment" / "MOEAD"
         experiment_dir.mkdir(parents=True, exist_ok=True)
         csv_path = experiment_dir / f"pareto_solutions_{timestamp}.csv"
@@ -821,30 +821,30 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None, circuit_mo
 
 if __name__ == "__main__":
     import argparse
-    
+
     # Set random seed for reproducibility
     SEED = 1
     seed_set(seed=SEED)
-    
+
     # Parse command line arguments
     parser = argparse.ArgumentParser(description='MOEAD多目标优化 - 支持真实电路和等效模型')
     parser.add_argument('--max_iter', type=int, default=50, help='最大迭代次数 (默认: 50)')
     parser.add_argument('--h', type=int, default=2, help='权重向量划分数 (默认: 2, 快速测试)')
-    parser.add_argument('--circuit_mode', type=int, default=1, choices=[1, 2], 
+    parser.add_argument('--circuit_mode', type=int, default=1, choices=[1, 2],
                        help='电路模式: 1=真实电路(慢但准确), 2=等效模型(快速近似), 默认=1')
-    
+
     args = parser.parse_args()
-    
+
     # Run MOEAD optimization
     # 推荐参数:
-    #   快速测试: --h=2 --max_iter=10 --circuit_mode=2 
+    #   快速测试: --h=2 --max_iter=10 --circuit_mode=2
     #   标准运行: --h=3 --max_iter=50 --circuit_mode=2
-    #   生产环境: --h=3 --max_iter=100 --circuit_mode=1 
-    
+    #   生产环境: --h=3 --max_iter=100 --circuit_mode=1
+
     print(f"\n运行参数:")
     print(f"  max_iter = {args.max_iter}")
     print(f"  h = {args.h}")
     print(f"  circuit_mode = {args.circuit_mode} ({'真实电路' if args.circuit_mode == 1 else '等效模型'})")
     print(f"  预计Pareto前沿解数量 ≈ {(args.h+1)*(args.h+2)*(args.h+3)//6}")
-    
+
     moead = main(max_iter=args.max_iter, circuit_mode=args.circuit_mode, h=args.h)

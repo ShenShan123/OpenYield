@@ -2,7 +2,7 @@
 SRAM Circuit Optimization using SMAC Algorithm
 使用SMAC算法的SRAM电路优化
 
-This file implements a SMAC (Sequential Model-based Algorithm Configuration) optimization algorithm 
+This file implements a SMAC (Sequential Model-based Algorithm Configuration) optimization algorithm
 for SRAM parameter optimization.
 该文件实现了用于SRAM参数优化的SMAC（基于序列模型的算法配置）优化算法。
 """
@@ -44,14 +44,14 @@ class SMACOptimizer(BaseOptimizer):
     SMAC optimizer class
     SMAC优化器类
     """
-    
-    def __init__(self, parameter_space, num_objectives=4, num_constraints=2, 
+
+    def __init__(self, parameter_space, num_objectives=4, num_constraints=2,
                  initial_result=None, initial_params=None, evaluate_backend=None):
         """
         Initialize SMAC optimizer
         初始化SMAC优化器
         """
-        super().__init__(parameter_space, "SMAC", num_objectives, num_constraints, 
+        super().__init__(parameter_space, "SMAC", num_objectives, num_constraints,
                          initial_result, initial_params)
         # Optional external evaluation function
         # 可选外部评估函数
@@ -60,7 +60,7 @@ class SMACOptimizer(BaseOptimizer):
         # Initialize configuration space
         # 初始化配置空间
         self.cs = self._create_config_space()
-        
+
         # Initialize SMAC state
         # 初始化SMAC状态
         self.evaluation_count = 0
@@ -71,13 +71,13 @@ class SMACOptimizer(BaseOptimizer):
         为SMAC创建配置空间
         """
         cs = ConfigurationSpace()
-        
+
         # Add hyperparameters for each dimension
         # 为每个维度添加超参数
         for i in range(self.dim):
             hp = CSH.UniformFloatHyperparameter(f"x_{i:03d}", 0.0, 1.0, default_value=0.5)
             cs.add_hyperparameter(hp)
-        
+
         return cs
 
     def smac_objective(self, config: Configuration, seed: int = 0) -> float:
@@ -88,37 +88,37 @@ class SMACOptimizer(BaseOptimizer):
         # Convert configuration to parameter vector
         # 将配置转换为参数向量
         x = torch.tensor([config[f"x_{i:03d}"] for i in range(self.dim)], dtype=torch.float32)
-        
+
         # Convert parameters
         # 转换参数
         params = self.parameter_space.convert_params(x)
-        
+
         print(f"\n===== SMAC评估 {self.evaluation_count + 1} =====")
         print("当前参数:")
         self.parameter_space.print_params(params)
-        
+
         start_time = time.time()
         eval_func = self.evaluate_backend if self.evaluate_backend is not None else evaluate_sram
         objectives, constraints, result, success = eval_func(params)
         end_time = time.time()
         print(f"评估用时: {end_time - start_time:.2f} 秒")
-        
+
         if success and result:
             merit = result['merit']
-            
+
             # Record results
             # 记录结果
             self.observe(x.numpy(), objectives, constraints, result, success, self.evaluation_count, "SMAC")
-            
+
             print(f"Merit: {merit:.6e}")
             print(f"SNM: Hold={result['hold_snm']:.6f}, Read={result['read_snm']:.6f}, Write={result['write_snm']:.6f}")
             print(f"Delay: Read={result['read_delay']*1e12:.2f}ps, Write={result['write_delay']*1e12:.2f}ps")
             print(f"Power: Read={result['read_power']:.2e}W, Write={result['write_power']:.2e}W")
             print(f"Area: {result['area']*1e12:.2f} µm²")
-            
+
             if merit > self.best_merit:
                 print(f"发现新的最优解: {merit:.6e}")
-            
+
             # SMAC minimizes, so return negative Merit
             # SMAC是最小化，所以返回负Merit
             self.evaluation_count += 1
@@ -203,10 +203,10 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None):
     # Define initial parameters (bitcell + peripheral circuits from YAML)
     # 定义初始参数（从YAML获取bitcell + 外围电路参数）
     initial_params = get_composite_initial_params()
-    
+
     print("Running initial point simulation to get baseline performance...")
     print("运行初始点仿真以获得基准性能...")
-    
+
     # Run initial evaluation
     # 运行初始评估
     if external_eval_fn is None:
@@ -227,7 +227,7 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None):
             initial_result = formatted_result
         else:
             initial_result = None
-    
+
     if initial_result:
         print(f"Initial point simulation successful!")
         print(f"初始点仿真成功！")
