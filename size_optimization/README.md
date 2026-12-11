@@ -1,6 +1,6 @@
 # SRAM sizing optimization
 
-This directory contains two independent workflows: circuit-backed searches that call the current SRAM compiler and Xyce, and the offline `openyield_v2/` surrogate package. Run commands from the repository root. The current release is V2.2.5; array and clock limits are in the [compiler tutorial](../sram_compiler/README.md).
+This directory contains two independent workflows: circuit-backed searches that call the current SRAM compiler and Xyce, and the offline `openyield_v2/` surrogate package. Run commands from the repository root. The current release is V2.2.6; array and clock limits are in the [compiler tutorial](../sram_compiler/README.md).
 
 ## Circuit-backed search
 
@@ -29,6 +29,24 @@ The earlier standalone architecture-stage SMAC class was unused and has been rem
 
 The [detailed algorithm notes](电路算法说明文档.md) describe the parameter space and objective. The [MOBO](MOBO/README.md) and [NSGA-II](NSGA-II/Readme.md) pages show their direct SRAM entry points. Equivalent circuit evaluations are approximations; compare with a full-transistor mode 0 run before interpreting their metrics.
 
+### Delay limits and returned designs
+
+Every circuit-backed evaluation checks two delay limits. Read delay must stay within 1.20 times the nominal read delay of the default design at the same array size, corner, temperature, and equivalent mode, and never above the clock's `low_read` budget. Write delay must stay within `metrics.delay.upper[1]` in `sram_compiler/config_yaml/global.yaml` (100 ps). Results carry the signed slack `delay / limit - 1` in `delay_slack`, the summed positive slack in `constraint_violation`, and a `feasible` flag. The default-design read baseline is simulated once per configuration and cached; if that simulation fails, the search stops with `BaselineCalibrationError` instead of running without a read limit. `experiment.py` applies the same limits in joint and fixed-configuration runs.
+
+Single-objective searches rank candidates by `merit - 10 * constraint_violation`, and a failed simulation scores -100. Each search returns its best feasible design, or the least-violating design when none is feasible; the returned `merit` is the raw FoM. NSGA-II uses constrained domination, MOEA/D replaces neighbours feasibility-first, and MOBO weights expected hypervolume improvement by a feasibility model. Their Pareto sets hold only feasible designs when any exist.
+
+Many sampled transistor sizes fail in simulation: the write does not finish inside the clock window, precharge overlaps the access, or Xyce aborts. These count as failed evaluations; the search continues.
+
+### Budgets and run cost
+
+`max_iter` is the number of circuit evaluations for every method. NSGA-II derives an even population of `2 * round(sqrt(max_iter))`, clipped to 4–100, and runs `max_iter // population - 1` generations after the initial population. MOEA/D uses the largest four-objective weight lattice with at most `max_iter / 5` subproblems unless `--h` is given. MOBO spends `min(20, max_iter // 2)` evaluations on initial samples and the rest on acquisitions.
+
+The `demo_*.py` entry points simulate a 32-row, 1-column array. `experiment.py` sets the array size per candidate; one full-transistor 16x16 evaluation took about 30 minutes in our checks. The conda Xyce build uses threaded OpenBLAS and otherwise starts one thread per core, so set the thread counts before running several searches at once:
+
+```bash
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
+```
+
 ## Offline OpenYield V2 package
 
 `openyield_v2/` reads bundled static 6T and 10T datasets. It does not call Xyce during optimization. Those datasets were collected under earlier cell and equivalent-model settings and are not current per-device yield evidence.
@@ -40,3 +58,5 @@ python -m size_optimization.openyield_v2.run_experiment
 ```
 
 See the [offline package guide](openyield_v2/README.md) for algorithm selection, budgets, and output files.
+
+The proposed method uses TabPFN. Recent `tabpfn` releases default to the 2.5 or 2.6 weights, which are gated behind a licence acceptance on first download; `export TABPFN_MODEL_VERSION=v2` selects the v2 weights, which download without that step.

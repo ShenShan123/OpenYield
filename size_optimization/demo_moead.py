@@ -843,23 +843,21 @@ if __name__ == "__main__":
 
     # Parse command line arguments
     parser = argparse.ArgumentParser(description='MOEAD多目标优化 - 支持真实电路和等效模型')
-    parser.add_argument('--max_iter', type=int, default=50, help='最大迭代次数 (默认: 50)')
-    parser.add_argument('--h', type=int, default=2, help='权重向量划分数 (默认: 2, 快速测试)')
+    parser.add_argument('--max_iter', type=int, default=50, help='电路评估预算 (默认: 50)')
+    parser.add_argument('--h', type=int, default=None, help='权重向量划分数 (默认: 按预算自动选择)')
     parser.add_argument('--circuit_mode', type=int, default=1, choices=[1, 2],
                        help='电路模式: 1=真实电路(慢但准确), 2=等效模型(快速近似), 默认=1')
 
     args = parser.parse_args()
 
     # Run MOEAD optimization
-    # 推荐参数:
-    #   快速测试: --h=2 --max_iter=10 --circuit_mode=2
-    #   标准运行: --h=3 --max_iter=50 --circuit_mode=2
-    #   生产环境: --h=3 --max_iter=100 --circuit_mode=1
+    # max_iter 为电路评估总数；未指定 --h 时选择不超过 max_iter/5 个子问题的最大权重格点。
+    h_used, gens = moead_schedule(args.max_iter, args.h)
 
     print(f"\n运行参数:")
-    print(f"  max_iter = {args.max_iter}")
-    print(f"  h = {args.h}")
+    print(f"  max_iter (评估预算) = {args.max_iter}")
+    print(f"  h = {h_used}, 代数 = {gens}")
     print(f"  circuit_mode = {args.circuit_mode} ({'真实电路' if args.circuit_mode == 1 else '等效模型'})")
-    print(f"  预计Pareto前沿解数量 ≈ {(args.h+1)*(args.h+2)*(args.h+3)//6}")
+    print(f"  子问题数 = {math.comb(h_used + 3, 3)}")
 
     moead = main(max_iter=args.max_iter, circuit_mode=args.circuit_mode, h=args.h)

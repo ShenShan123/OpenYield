@@ -501,7 +501,7 @@ if __name__ == "__main__":
     SEED = 1
     seed_set(seed=SEED)
     parser = argparse.ArgumentParser(description='MOBO多目标优化')
-    parser.add_argument('--max_iter', type=int, default=50)
+    parser.add_argument('--max_iter', type=int, default=50, help='circuit evaluation budget')
     parser.add_argument('--circuit_mode', type=int, default=1, choices=[1, 2])
     args = parser.parse_args()
     main(max_iter=args.max_iter, circuit_mode=args.circuit_mode)
