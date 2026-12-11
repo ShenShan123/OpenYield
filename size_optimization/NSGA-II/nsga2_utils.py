@@ -23,15 +23,32 @@ class NSGA2Utils:
             population.append(individual)
         return population
 
+    @staticmethod
+    def dominates(individual, other_individual):
+        """Deb's constrained domination over ``individual.violation`` (0 = feasible).
+
+        A feasible solution dominates an infeasible one, a smaller violation
+        dominates a larger one, and two feasible solutions compare by Pareto
+        dominance (all objectives minimised).  Defined here rather than on
+        Individual so a same-named module from another package cannot change it.
+        """
+        violation = getattr(individual, 'violation', 0.0) or 0.0
+        other_violation = getattr(other_individual, 'violation', 0.0) or 0.0
+        if violation > 0.0 or other_violation > 0.0:
+            return violation < other_violation
+        no_worse = all(a <= b for a, b in zip(individual.objectives, other_individual.objectives))
+        better = any(a < b for a, b in zip(individual.objectives, other_individual.objectives))
+        return no_worse and better
+
     def fast_nondominated_sort(self, population):
         population.fronts = [[]]
         for individual in population:
             individual.domination_count = 0
             individual.dominated_solutions = []
             for other_individual in population:
-                if individual.dominates(other_individual):
+                if self.dominates(individual, other_individual):
                     individual.dominated_solutions.append(other_individual)
-                elif other_individual.dominates(individual):
+                elif self.dominates(other_individual, individual):
                     individual.domination_count += 1
             if individual.domination_count == 0:
                 individual.rank = 0
@@ -77,7 +94,10 @@ class NSGA2Utils:
         while len(children) < len(population):
             parent1 = self.__tournament(population)
             parent2 = parent1
-            while parent1 == parent2:
+            # Bounded retry: a converged population may hold only identical parents.
+            for _ in range(20):
+                if parent1 != parent2:
+                    break
                 parent2 = self.__tournament(population)
             child1, child2 = self.__crossover(parent1, parent2)
             self.__mutate(child1)

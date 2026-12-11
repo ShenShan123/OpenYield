@@ -21,17 +21,19 @@ class Evolution:
         print(f'锦标赛参数: {self.utils.num_of_tour_particips}, 交叉参数: {self.utils.crossover_param}, 变异参数: {self.utils.mutation_param}')
         print('=' * 70)
         
+        # Evaluations: num_of_individuals for the initial population, then one
+        # brood of children per generation (none is simulated after the last).
         self.population = self.utils.create_initial_population()
         self.utils.fast_nondominated_sort(self.population)
         for front in self.population.fronts:
             self.utils.calculate_crowding_distance(front)
-        children = self.utils.create_children(self.population)
-        returned_population = None
-        
+        returned_population = self.population
+
         print('\n开始进化迭代...')
         print('-' * 70)
-        
+
         for i in tqdm(range(self.num_of_generations), desc='进化进度'):
+            children = self.utils.create_children(self.population)
             self.population.extend(children)
             self.utils.fast_nondominated_sort(self.population)
             new_population = Population()
@@ -48,8 +50,7 @@ class Evolution:
             self.utils.fast_nondominated_sort(self.population)
             for front in self.population.fronts:
                 self.utils.calculate_crowding_distance(front)
-            children = self.utils.create_children(self.population)
-            
+
             # 每10代输出一次统计信息
             if (i + 1) % 10 == 0 or i == 0:
                 pareto_front = self.population.fronts[0]

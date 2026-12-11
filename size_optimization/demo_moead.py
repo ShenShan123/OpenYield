@@ -5,10 +5,12 @@ SRAM Circuit Optimization using MOEAD Algorithm
 9维输入: row_idx, col_idx, pu_width, pd_width, pg_width, length, pd_model_idx, pg_model_idx, pmos_model_idx
 """
 
+import math
 import os
 import sys
 import time
 import numpy as np
+import torch
 import warnings
 import csv
 from pathlib import Path
@@ -48,6 +50,7 @@ from size_optimization.exp_utils import (
     seed_set, create_directories, evaluate_sram, ModifiedSRAMParameterSpace,
     get_default_transistor_features,
     get_peripheral_params_from_yaml, PERIPHERAL_ALL_KEYS,
+    BestTracker, constraint_violation,
 )
 from utils import estimate_bitcell_area
 
@@ -55,7 +58,23 @@ from utils import estimate_bitcell_area
 from moead import MOEAD, Problem
 
 
-def main(config_path="config_sram.yaml", problem=None, max_iter=None, circuit_mode=1, h=17, T_size=None):
+def moead_schedule(budget, h=None, num_objectives=4):
+    """Return ``(h, max_gen)`` simulating at most ``budget`` designs.
+
+    Population = C(h + m - 1, m - 1) weight vectors; the initial population and
+    each generation cost one evaluation per subproblem.  Without an explicit
+    ``h`` the largest lattice with at most budget / 5 subproblems is used.
+    """
+    budget = max(1, int(budget))
+    pop = lambda hh: math.comb(hh + num_objectives - 1, num_objectives - 1)
+    if h is None:
+        h = 1
+        while pop(h + 1) <= budget // 5:
+            h += 1
+    return int(h), max(0, budget // pop(h) - 1)
+
+
+def main(config_path="config_sram.yaml", problem=None, max_iter=None, circuit_mode=1, h=None, T_size=None):
     """
     Main function for MOEAD joint optimization
     MOEAD联合优化主函数
@@ -63,12 +82,16 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None, circuit_mo
     Parameters:
         config_path: Path to SRAM configuration file
         problem: Problem object tuple (parameter_space, eval_fn, constraints_fn) from experiment.py
-        max_iter: Maximum number of iterations (maps to max_gen for MOEAD)
+        max_iter: Evaluation budget, as for the other optimizers (default 800);
+                  generations = budget // population - 1
         circuit_mode: Circuit simulation mode
                      1 = 真实电路 (Real Circuit, 使用SPICE仿真, 慢但准确)
                      2 = 等效模型 (Equivalent Model, 使用代理模型, 快但近似)
-        h: 权重向量划分数 (控制Pareto前沿解的数量)
+        h: 权重向量划分数 (控制Pareto前沿解的数量); None derives it from the budget
         T_size: 邻域大小 (如果为None则根据h自动设置)
+
+    Delay limits enter through constrained replacement and a constrained
+    archive; the returned best is the feasible-first design over every evaluation.
 
     Note: This function performs joint optimization of both architecture and transistor parameters
     注意: 此函数同时优化架构参数和晶体管参数
@@ -90,8 +113,12 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None, circuit_mo
     log_fileobj = open(log_file, 'w', encoding='utf-8')
     sys.stdout = Tee(original_stdout, log_fileobj)
 
-    # MOEAD特定参数
-    max_gen = max_iter if max_iter is not None else 800
+    # MOEAD特定参数: lattice and generations that fit the evaluation budget
+    budget = max_iter if max_iter is not None else 800
+    h, max_gen = moead_schedule(budget, h)
+    if math.comb(h + 3, 3) > budget:
+        print(f"Warning: h={h} gives {math.comb(h + 3, 3)} subproblems, above the budget {budget}")
+    tracker = BestTracker()
     if T_size is None:
         # 根据h自动设置T_size
         if h <= 2:
@@ -142,8 +169,16 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None, circuit_mo
     print(f"  总容量: {arch_space.total_bits} bits (32KB)")
     print(f"  晶体管参数: 7维连续+离散空间")
 
-    # 创建评估缓存,避免同一参数组合重复仿真
+    # 创建评估缓存,避免同一参数组合重复仿真 (objectives, violation and the
+    # Pareto report all read it; each design is simulated once)
     evaluation_cache = {}
+
+    def evaluate_cached(*features):
+        key = (int(features[0]), int(features[1])) + tuple(round(float(v), 10) for v in features[2:6]) + \
+            tuple(int(v) for v in features[6:9])
+        if key not in evaluation_cache:
+            evaluation_cache[key] = evaluate_joint(*features)
+        return evaluation_cache[key]
     evaluation_counter = {'count': 0, 'total': '?'}  # 评估计数器，先用?占位
     iteration_csv_tag = f"MOEAD_{max_gen}_h{h}_{timestamp}"
     experiment_dir = Path(project_root) / "size_optimization" / "experiment" / "MOEAD"
@@ -265,6 +300,9 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None, circuit_mo
             max_power = result.get("max_power", 0)
             if min_snm > 0 and max_power > 0 and area > 0 and max_delay > 0:
                 fom = np.log10(min_snm / (max_power * np.sqrt(area) * max_delay))
+            result["merit"] = fom
+            result["num_arrays"] = num_arrays
+        tracker.offer(dict(params_dict, rows=rows, cols=cols), constraints, result, success)
         record = {
             "iteration": iteration_num,
             "fom": fom,
@@ -322,7 +360,7 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None, circuit_mo
         联合优化统一评估函数: 一次仿真返回4个目标值（输入为标准化参数）
         返回: [obj1_snm, obj2_power, obj3_area, obj4_delay]
         """
-        objectives, constraints, result, success = evaluate_joint(
+        objectives, constraints, result, success = evaluate_cached(
             row_idx, col_idx, pu_width_norm, pd_width_norm, pg_width_norm, length_norm,
             pd_model_idx, pg_model_idx, pmos_model_idx
         )
@@ -347,29 +385,13 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None, circuit_mo
             # SNM=0(worst), power=1mW(bad >>1-100uW), area=1e-3m2(bad >>1e-8m2), delay=10us(bad >>1-5ns)
             return [0.0, 10.0, 5e-6, 5e-8]
 
-    # 使用闭包缓存评估结果，避免同一参数重复评估
-    last_eval_params = {'params': None, 'results': None}
-
-    def get_objectives_for_params(row_idx, col_idx, pu_width_norm, pd_width_norm, pg_width_norm, length_norm,
-                                  pd_model_idx, pg_model_idx, pmos_model_idx):
+    def get_objectives_for_params(*features):
         """获取或计算9维参数对应的4个目标值（输入为标准化参数）"""
-        params_key = (
-            int(row_idx), int(col_idx), pu_width_norm, pd_width_norm, pg_width_norm, length_norm,
-            int(pd_model_idx), int(pg_model_idx), int(pmos_model_idx)
-        )
+        return evaluate_multi_objectives(*features)
 
-        # 如果参数相同，直接返回缓存的结果
-        if last_eval_params['params'] == params_key:
-            return last_eval_params['results']
-
-        # 否则重新评估
-        results = evaluate_multi_objectives(
-            row_idx, col_idx, pu_width_norm, pd_width_norm, pg_width_norm, length_norm,
-            pd_model_idx, pg_model_idx, pmos_model_idx
-        )
-        last_eval_params['params'] = params_key
-        last_eval_params['results'] = results
-        return results
+    def violation_of(*features):
+        _, constraints, result, success = evaluate_cached(*features)
+        return constraint_violation(constraints) if success and result else float('inf')
 
     def f1_snm(row_idx, col_idx, pu_width_norm, pd_width_norm, pg_width_norm, length_norm,
                pd_model_idx, pg_model_idx, pmos_model_idx):
@@ -491,10 +513,14 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None, circuit_mo
                 _area = result_ret.get('area', 0.0)
                 _max_delay = max(result_ret.get('read_delay', 0), result_ret.get('write_delay', 0))
                 objs = [-_min_snm, _max_power, _area, _max_delay]
+                _violation = constraint_violation(constraints_ret)
             else:
                 objs = [0.0, 10.0, 5e-6, 5e-8]
-            _ext_results_cache[key] = (objs, result_ret, success_ret)
-            return (objs, result_ret, success_ret)
+                _violation = float('inf')
+            tracker.offer(_ext_param_space.convert_params(torch.tensor(x, dtype=torch.float32)),
+                          constraints_ret, result_ret, success_ret)
+            _ext_results_cache[key] = (objs, result_ret, success_ret, _violation)
+            return _ext_results_cache[key]
 
         _ext_obj_cache = {'key': None, 'objs': None}
 
@@ -503,7 +529,7 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None, circuit_mo
             key = tuple(round(v, 10) for v in x)
             if _ext_obj_cache['key'] == key:
                 return _ext_obj_cache['objs']
-            objs, _, _ = _eval_ext_full(*args)
+            objs = _eval_ext_full(*args)[0]
             _ext_obj_cache['key'] = key
             _ext_obj_cache['objs'] = objs
             return objs
@@ -512,6 +538,7 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None, circuit_mo
         f2_power = lambda *a: _eval_ext_objs(*a)[1]
         f3_area = lambda *a: _eval_ext_objs(*a)[2]
         f4_delay = lambda *a: _eval_ext_objs(*a)[3]
+        violation_of = lambda *a: _eval_ext_full(*a)[3]
 
         print(f"\n使用外部参数空间（包含外围电路优化），维度: {_total_dim}")
 
@@ -523,7 +550,8 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None, circuit_mo
         variables_type=variables_type,
         expand=True,
         same_range=False,
-        default_features=default_features
+        default_features=default_features,
+        violation=violation_of,
     )
 
     print(f"\n优化问题定义:")
@@ -653,11 +681,7 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None, circuit_mo
                 rows = params.get('rows', 0)
                 cols = params.get('cols', 0)
                 # 从缓存获取结果
-                _cache_key = tuple(round(float(v), 10) for v in state)
-                if _cache_key in _ext_results_cache:
-                    _, result, _ = _ext_results_cache[_cache_key]
-                else:
-                    _, result, _ = _eval_ext_full(*state)
+                _, result, _, _violation = _eval_ext_full(*state)
             else:
                 # 内部9维: 2个架构索引 + 4个连续参数 + 3个模型索引
                 rows = arch_space.row_choices[int(state[0])]
@@ -671,10 +695,8 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None, circuit_mo
                 params['cols'] = cols
                 params['row_idx'] = int(state[0])
                 params['col_idx'] = int(state[1])
-                _, _, result, _ = evaluate_joint(
-                    state[0], state[1], state[2], state[3],
-                    state[4], state[5], state[6], state[7], state[8]
-                )
+                _, _, result, _ = evaluate_cached(*state)
+                _violation = violation_of(*state)
 
             # 从result中提取实际字段值，确保与experiment.py一致
             min_snm = result.get('min_snm', 0) if result else 0
@@ -692,7 +714,9 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None, circuit_mo
                     'max_delay': max_delay     # 使用max_delay
                 },
                 'result': result,
-                'state': state.tolist() if hasattr(state, 'tolist') else state
+                'state': state.tolist() if hasattr(state, 'tolist') else state,
+                'constraint_violation': _violation,
+                'feasible': _violation == 0.0,
             })
 
         experiment_dir = Path(project_root) / "size_optimization" / "experiment" / "MOEAD"
@@ -722,12 +746,14 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None, circuit_mo
                 }
             # 添加外围电路参数
             for pk in PERIPHERAL_ALL_KEYS:
-                rec_dict[pk] = _peripheral_defaults.get(pk, "")
+                rec_dict[pk] = params.get(pk, _peripheral_defaults.get(pk, ""))
             rec_dict.update({
                     "min_snm": objectives.get("min_snm"),
                     "max_power": objectives.get("max_power"),
                     "area": objectives.get("area"),
                     "max_delay": objectives.get("max_delay"),
+                    "constraint_violation": sol.get("constraint_violation"),
+                    "feasible": sol.get("feasible"),
                 })
             records.append(rec_dict)
         fieldnames = [
@@ -747,6 +773,8 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None, circuit_mo
             "max_power",
             "area",
             "max_delay",
+            "constraint_violation",
+            "feasible",
         ]
         with open(csv_path, "w", newline="", encoding="utf-8") as f:
             writer = csv.DictWriter(f, fieldnames=fieldnames)
@@ -755,33 +783,20 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None, circuit_mo
                 writer.writerow(rec)
         print(f"MOEAD pareto CSV saved to: {csv_path}")
 
-        # Pick best solution by FoM for experiment.py compatibility
-        _best_sol = None
-        _best_fom = -1e9
-        for _s in pareto_solutions:
-            _r = _s.get('result')
-            if _r:
-                _snm = _r.get('min_snm', 0)
-                _pwr = _r.get('max_power', 0)
-                _ar = _r.get('area', 0)
-                _dl = max(_r.get('read_delay', 0), _r.get('write_delay', 0))
-                if _snm > 0 and _pwr > 0 and _ar > 0 and _dl > 0:
-                    _f = np.log10(_snm / (_pwr * np.sqrt(_ar) * _dl))
-                    if _f > _best_fom:
-                        _best_fom = _f
-                        _best_sol = _s
-
-        return {
+        # Feasible-first best over every evaluation (the archive above is
+        # constrained, so it holds only feasible designs whenever one exists).
+        print(f"MOEAD: {tracker.summary()}")
+        best = tracker.as_result(len(evaluation_cache) if not _use_external else len(_ext_results_cache))
+        best.update({
             'algorithm': 'MOEAD',
             'is_multiobjective': True,
             'pareto_solutions': pareto_solutions,
             'num_solutions': len(pareto_solutions),
-            'iteration': max_gen,
+            'generations': max_gen,
+            'h': h,
             'moead': moead,
-            'params': _best_sol.get('params') if _best_sol else None,
-            'merit': _best_fom if _best_fom > -1e9 else None,
-            'result': _best_sol.get('result') if _best_sol else None,
-        }
+        })
+        return best
     else:
         experiment_dir = Path(project_root) / "size_optimization" / "experiment" / "MOEAD"
         experiment_dir.mkdir(parents=True, exist_ok=True)

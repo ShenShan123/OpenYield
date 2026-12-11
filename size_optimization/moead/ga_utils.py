@@ -242,7 +242,7 @@ def envolution(moead):
 
             k = random.randint(0, moead.T_size - 1)
             l = random.randint(0, moead.T_size - 1)
-            while l == k:
+            while l == k and moead.T_size > 1:
                 l = random.randint(0, moead.T_size - 1)
 
             ik = Bi[k]

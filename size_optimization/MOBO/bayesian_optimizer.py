@@ -5,6 +5,7 @@ import time
 from sklearn.gaussian_process import GaussianProcessRegressor
 from sklearn.gaussian_process.kernels import RBF, ConstantKernel as C
 from sklearn.preprocessing import StandardScaler
+from scipy.stats import norm
 from tqdm import tqdm
 from acquisition import (
     extract_pareto_front, 
@@ -56,6 +57,16 @@ class BayesianOptimizer:
                 )
             )
         
+        # Optional feasibility model: ``problem.constraint(*x)`` returns a signed
+        # margin (<= 0 feasible, inf for a failed evaluation). EHVI is weighted by
+        # the probability of feasibility and measured against the feasible front.
+        self.has_constraint = callable(getattr(problem, 'constraint', None))
+        self.scaler_g = StandardScaler()
+        self.gp_constraint = GaussianProcessRegressor(
+            kernel=C(1.0, (1e-4, 1e4)) * RBF(1.0, (1e-4, 1e3)),
+            alpha=1e-3, n_restarts_optimizer=1, normalize_y=True, optimizer='fmin_l_bfgs_b',
+        ) if self.has_constraint else None
+
         # 不再预生成所有候选点（避免内存爆炸）
         # 搜索空间：8^9 = 134,217,728 太大！
         # 改为按需动态生成
@@ -75,12 +86,17 @@ class BayesianOptimizer:
         
         # 初始采样
         print("第1步: 初始随机采样...")
-        X_train, Y_train = self._initial_sampling()
+        X_train, Y_train, G_train = self._initial_sampling()
         
-        # 设置参考点
+        # 设置参考点: just beyond the worst successful value of each (minimised)
+        # objective; scaling the maximum would move it inward for negative ones.
         if self.ref_point is None:
-            self.ref_point = (np.max(Y_train, axis=0) * 1.2).tolist()
-            ref_str = ", ".join([f"{v:.4f}" for v in self.ref_point])
+            ok = np.isfinite(G_train)
+            Y_ref = Y_train[ok] if ok.any() else Y_train
+            y_max, y_min = np.max(Y_ref, axis=0), np.min(Y_ref, axis=0)
+            span = np.maximum(y_max - y_min, 1e-6 * (np.abs(y_max) + np.abs(y_min)) + 1e-30)
+            self.ref_point = (y_max + 0.1 * span).tolist()
+            ref_str = ", ".join([f"{v:.4e}" for v in self.ref_point])
             print(f"自动设置参考点: [{ref_str}]")
         
         # 贝叶斯迭代
@@ -92,6 +108,7 @@ class BayesianOptimizer:
             # 智能数据选择策略：保留帕累托前沿 + 随机采样
             max_train_size = 600  # 增加到600个点以提高模型质量
             
+            selected_indices = None
             if len(X_train) > max_train_size:
                 # 提取当前帕累托前沿索引
                 pareto_indices_temp = extract_pareto_front(Y_train)
@@ -143,9 +160,12 @@ class BayesianOptimizer:
                 tqdm.write(f"警告: GP训练出现异常 - {str(e)}, 使用上一次模型")
             gp_time = time.time() - gp_start
             
-            # 提取帕累托前沿
-            pareto_indices = extract_pareto_front(Y_train)
-            pareto_front = Y_train[pareto_indices].tolist()
+            if self.has_constraint:
+                self._fit_constraint(X_train_scaled, G_train if selected_indices is None else G_train[selected_indices])
+
+            # 提取帕累托前沿 (feasible designs only when any exists)
+            pareto_indices = self._constrained_front(Y_train, G_train)
+            pareto_front = Y_train[pareto_indices].tolist() if self._any_feasible(G_train) else []
             
             # 找最佳候选点
             acq_start = time.time()
@@ -155,17 +175,19 @@ class BayesianOptimizer:
             # 评估新点
             eval_start = time.time()
             y_new = self._evaluate(best_candidate)
+            g_new = self._constraint(best_candidate)
             eval_time = time.time() - eval_start
             
             # 添加到训练集
             X_train = np.vstack([X_train, best_candidate])
             Y_train = np.vstack([Y_train, y_new])
+            G_train = np.append(G_train, g_new)
             
             iter_time = time.time() - iter_start_time
             
             # 每10次迭代显示详细信息（改为更频繁的监控）
             if (iteration + 1) % 10 == 0:
-                current_pareto = extract_pareto_front(Y_train)
+                current_pareto = self._constrained_front(Y_train, G_train)
                 # 计算帕累托前沿的变化
                 pareto_change = len(current_pareto) - len(pareto_indices)
                 change_symbol = "+" if pareto_change > 0 else ""
@@ -178,9 +200,10 @@ class BayesianOptimizer:
         
         # 提取最终帕累托前沿
         print(f"\n第3步: 提取最终帕累托前沿...")
-        pareto_indices = extract_pareto_front(Y_train)
+        pareto_indices = self._constrained_front(Y_train, G_train)
         X_pareto = X_train[pareto_indices]
         Y_pareto = Y_train[pareto_indices]
+        self.X_train, self.Y_train, self.G_train = X_train, Y_train, G_train
         
         print(f"优化完成！帕累托前沿共有 {len(pareto_indices)} 个解")
         print(f"目标值范围:")
@@ -188,12 +211,56 @@ class BayesianOptimizer:
             print(f"  Objective {i + 1}: [{np.min(Y_pareto[:, i]):.6f}, {np.max(Y_pareto[:, i]):.6f}]")
         
         pareto_individuals = create_individuals_from_front(X_pareto, Y_pareto)
+        for ind, g in zip(pareto_individuals, G_train[pareto_indices]):
+            ind.violation = float(max(g, 0.0))
         return pareto_individuals
+
+    @staticmethod
+    def _any_feasible(G):
+        return bool(np.any(np.asarray(G) <= 0.0))
+
+    def _constrained_front(self, Y, G):
+        """Pareto front of the feasible designs, or of the least-violating ones."""
+        G = np.asarray(G, dtype=float)
+        if self._any_feasible(G):
+            pool = np.flatnonzero(G <= 0.0)
+        elif np.isfinite(G).any():
+            pool = np.flatnonzero(G == np.min(G))
+        else:
+            pool = np.arange(len(Y))
+        return [int(pool[i]) for i in extract_pareto_front(Y[pool])]
+
+    def _constraint(self, x):
+        if not self.has_constraint:
+            return 0.0
+        return float(self.problem.constraint(*x) if self.problem.expand else self.problem.constraint(x))
+
+    def _fit_constraint(self, X_scaled, G):
+        G = np.asarray(G, dtype=float).copy()
+        finite = np.isfinite(G)
+        # Failed evaluations count as clearly infeasible for the feasibility model.
+        G[~finite] = (np.max(G[finite]) if finite.any() else 0.0) + 1.0
+        try:
+            self.gp_constraint.fit(X_scaled, self.scaler_g.fit_transform(G.reshape(-1, 1)).flatten())
+        except Exception as e:
+            tqdm.write(f"警告: 约束GP训练出现异常 - {str(e)}")
+
+    def _feasibility(self, candidates_scaled):
+        if not self.has_constraint:
+            return np.ones(len(candidates_scaled))
+        try:
+            mu_s, sd_s = self.gp_constraint.predict(candidates_scaled, return_std=True)
+        except Exception:
+            return np.ones(len(candidates_scaled))
+        mu = self.scaler_g.inverse_transform(mu_s.reshape(-1, 1)).flatten()
+        sd = np.maximum(sd_s * self.scaler_g.scale_[0], 1e-12)
+        return norm.cdf(-mu / sd)
     
     def _initial_sampling(self):
         """初始随机采样"""
         X_train = []
         Y_train = []
+        G_train = []
         
         for _ in tqdm(range(self.n_initial), desc="初始采样"):
             individual = self.problem.generate_individual()
@@ -201,8 +268,9 @@ class BayesianOptimizer:
             y = self._evaluate(x)
             X_train.append(x)
             Y_train.append(y)
+            G_train.append(self._constraint(x))
         
-        return np.array(X_train), np.array(Y_train)
+        return np.array(X_train), np.array(Y_train), np.array(G_train, dtype=float)
     
     def _evaluate(self, x):
         """评估目标值"""
@@ -241,8 +309,10 @@ class BayesianOptimizer:
             mu_list.append(mu)
             sigma_list.append(sigma)
         
-        # 计算EHVI（使用优化的采样次数）
-        best_ehvi = -np.inf
+        # 计算EHVI（使用优化的采样次数）, weighted by the probability of feasibility;
+        # ties (e.g. no expected improvement) go to the likelier-feasible candidate.
+        p_feasible = self._feasibility(candidates_scaled)
+        best_key = (-np.inf, -np.inf)
         best_idx = 0
         
         for i in range(len(candidates)):
@@ -254,9 +324,9 @@ class BayesianOptimizer:
                 self.ref_point,
                 n_samples=self.mc_samples  # 使用优化的采样次数
             )
-            
-            if ehvi > best_ehvi:
-                best_ehvi = ehvi
+            key = (ehvi * p_feasible[i], p_feasible[i])
+            if key > best_key:
+                best_key = key
                 best_idx = i
         
         return candidates[best_idx]

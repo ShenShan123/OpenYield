@@ -80,17 +80,28 @@ def cpt_tchbycheff(moead, idx, individual):
     return max_val
 
 
+def _violation(individual):
+    return getattr(individual, 'violation', 0.0) or 0.0
+
+
 def update_BTX(moead, P_B, new_individual):
-    """根据新个体更新邻域内的个体"""
+    """Replace neighbours the new individual beats on their subproblems.
+
+    Feasibility comes first (smaller violation wins); feasible solutions
+    compare by the Tchebycheff value of the neighbour's weight vector.
+    """
+    new_violation = _violation(new_individual)
     for j in P_B:
         old_individual = moead.Pop[j]
-        d_old = cpt_tchbycheff(moead, j, old_individual)
-        d_new = cpt_tchbycheff(moead, j, new_individual)
-
-        if d_new < d_old:
+        old_violation = _violation(old_individual)
+        if new_violation > 0.0 or old_violation > 0.0:
+            better = new_violation < old_violation
+        else:
+            better = cpt_tchbycheff(moead, j, new_individual) < cpt_tchbycheff(moead, j, old_individual)
+        if better:
             moead.Pop[j].features = new_individual.features[:]
             moead.Pop[j].objectives = new_individual.objectives[:]
-            update_EP_By_ID(moead, j, new_individual.objectives)
+            moead.Pop[j].violation = new_violation
 
 
 def is_dominate(objectives1, objectives2):
@@ -104,67 +115,42 @@ def is_dominate(objectives1, objectives2):
     return better_in_any
 
 
+def constrained_dominates(objectives1, violation1, objectives2, violation2):
+    """Deb's constrained domination: feasibility first, then Pareto dominance."""
+    if violation1 > 0.0 or violation2 > 0.0:
+        return violation1 < violation2
+    return is_dominate(objectives1, objectives2)
+
+
 def init_EP(moead):
-    """初始化Pareto前沿"""
+    """Initialise the external archive from the initial population."""
+    moead.EP_X_ID, moead.EP_X_FV, moead.EP_X_FEAT, moead.EP_X_CV = [], [], [], []
     for pi in range(moead.Pop_size):
-        individual = moead.Pop[pi]
-        is_pareto = True
-
-        for ppi in range(moead.Pop_size):
-            if pi != ppi:
-                other_individual = moead.Pop[ppi]
-                if is_dominate(other_individual.objectives, individual.objectives):
-                    is_pareto = False
-                    break
-
-        if is_pareto:
-            moead.EP_X_ID.append(pi)
-            moead.EP_X_FV.append(individual.objectives[:])
+        update_EP_By_Individual(moead, pi, moead.Pop[pi])
     print(f'初始Pareto前沿: {len(moead.EP_X_ID)}个解')
 
 
-def update_EP_By_ID(moead, id, objectives):
-    """如果id在EP中,更新其目标值"""
-    if id in moead.EP_X_ID:
-        position_pi = moead.EP_X_ID.index(id)
-        moead.EP_X_FV[position_pi][:] = objectives[:]
-
-
 def update_EP_By_Individual(moead, id_new, new_individual):
-    """根据新个体更新Pareto前沿"""
-    objectives_new = new_individual.objectives
+    """Add a copy of the new individual to the constrained non-dominated archive.
 
-    # 检查是否被现有EP中的解支配
-    dominated_by_ep = False
-    for ep_obj in moead.EP_X_FV:
-        if is_dominate(ep_obj, objectives_new):
-            dominated_by_ep = True
-            break
+    The archive stores copies of features, objectives and violation, because
+    population slots are overwritten as the search proceeds.  ``EP_X_ID``
+    keeps the index of the subproblem that produced each entry.
+    """
+    objectives_new = list(new_individual.objectives)
+    violation_new = _violation(new_individual)
+    features_new = list(new_individual.features)
 
-    if dominated_by_ep:
-        return
-
-    # 检查目标值距离(避免重复解)
-    epsilon = 0.001
-    for ep_obj in moead.EP_X_FV:
-        dist = sum((ep_obj[i] - objectives_new[i])**2 for i in range(len(ep_obj)))**0.5
-        if dist < epsilon:
+    for ep_obj, ep_cv, ep_feat in zip(moead.EP_X_FV, moead.EP_X_CV, moead.EP_X_FEAT):
+        if ep_feat == features_new or constrained_dominates(ep_obj, ep_cv, objectives_new, violation_new):
             return
 
-    # 删除被新解支配的EP中的解
-    new_EP_X_ID = []
-    new_EP_X_FV = []
-    for i in range(len(moead.EP_X_ID)):
-        if not is_dominate(objectives_new, moead.EP_X_FV[i]):
-            new_EP_X_ID.append(moead.EP_X_ID[i])
-            new_EP_X_FV.append(moead.EP_X_FV[i])
-
-    moead.EP_X_ID = new_EP_X_ID
-    moead.EP_X_FV = new_EP_X_FV
-
-    # 添加新解到EP
-    moead.EP_X_ID.append(id_new)
-    moead.EP_X_FV.append(objectives_new[:])
+    keep = [i for i in range(len(moead.EP_X_FV))
+            if not constrained_dominates(objectives_new, violation_new, moead.EP_X_FV[i], moead.EP_X_CV[i])]
+    moead.EP_X_ID = [moead.EP_X_ID[i] for i in keep] + [id_new]
+    moead.EP_X_FV = [moead.EP_X_FV[i] for i in keep] + [objectives_new]
+    moead.EP_X_FEAT = [moead.EP_X_FEAT[i] for i in keep] + [features_new]
+    moead.EP_X_CV = [moead.EP_X_CV[i] for i in keep] + [violation_new]
 
 
 def Creat_Pop(moead):

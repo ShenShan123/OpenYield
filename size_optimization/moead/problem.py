@@ -4,10 +4,14 @@ import numpy as np
 
 class Problem:
 
-    def __init__(self, objectives, num_of_variables, variables_range, variables_type, expand=True, same_range=False, default_features=None):
+    def __init__(self, objectives, num_of_variables, variables_range, variables_type, expand=True, same_range=False, default_features=None,
+                 violation=None):
         """
         variables_type: list of 'int' or 'float' indicating the type of each variable
+        violation: optional callable on the features returning the summed
+            constraint violation (0 = feasible), stored as ``individual.violation``
         """
+        self.violation = violation
         self.num_of_objectives = len(objectives)
         self.num_of_variables = num_of_variables
         self.objectives = objectives
@@ -42,3 +46,8 @@ class Problem:
             individual.objectives = [f(*individual.features) for f in self.objectives]
         else:
             individual.objectives = [f(individual.features) for f in self.objectives]
+        if self.violation is not None:
+            individual.violation = (self.violation(*individual.features) if self.expand
+                                    else self.violation(individual.features))
+        else:
+            individual.violation = 0.0

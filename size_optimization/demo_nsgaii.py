@@ -5,10 +5,12 @@ SRAM Circuit Optimization using NSGA-II
 9维输入: row_idx, col_idx, pu_width, pd_width, pg_width, length, pd_model_idx, pg_model_idx, pmos_model_idx
 """
 
+import math
 import os
 import sys
 import time
 import numpy as np
+import torch
 import warnings
 import csv
 from pathlib import Path
@@ -41,6 +43,7 @@ from size_optimization.exp_utils import (
     seed_set, create_directories, evaluate_sram, ModifiedSRAMParameterSpace,
     get_default_transistor_features,
     get_peripheral_params_from_yaml, PERIPHERAL_ALL_KEYS,
+    BestTracker, constraint_violation,
 )
 from utils import estimate_bitcell_area
 
@@ -51,7 +54,10 @@ from evolution import Evolution
 
 # Define Problem class for NSGA-II
 class Problem:
-    def __init__(self, objectives, num_of_variables, variables_range, variables_type=None, expand=True, same_range=False, default_features=None):
+    def __init__(self, objectives, num_of_variables, variables_range, variables_type=None, expand=True, same_range=False, default_features=None,
+                 violation=None):
+        # ``violation(*features)`` returns the summed delay violation (0 = feasible)
+        self.violation = violation
         self.objectives = objectives
         self.num_of_variables = num_of_variables
         self.variables_range = variables_range
@@ -116,10 +122,33 @@ class Problem:
             individual.objectives = [f(*individual.features) for f in self.objectives]
         else:
             individual.objectives = [f(individual.features) for f in self.objectives]
+        if self.violation is not None:
+            individual.violation = (self.violation(*individual.features) if self.expand
+                                    else self.violation(individual.features))
 
-def main(config_path="config_sram.yaml", problem=None, max_iter=None, circuit_mode=1):
+
+def nsga2_schedule(budget, pop_size=None):
+    """Return ``(pop_size, generations)`` simulating at most ``budget`` designs.
+
+    The initial population costs ``pop_size`` evaluations and each generation
+    one brood of ``pop_size`` children.
+    """
+    budget = max(2, int(budget))
+    if pop_size is None:
+        pop_size = min(100, max(4, 2 * int(round(math.sqrt(budget)))))
+    pop_size = max(2, min(int(pop_size), budget))
+    pop_size -= pop_size % 2
+    return pop_size, max(0, budget // pop_size - 1)
+
+
+def main(config_path="config_sram.yaml", problem=None, max_iter=None, circuit_mode=1, pop_size=None):
     """
     Main function for NSGA-II joint optimization
+
+    ``max_iter`` is the evaluation budget, as for the other optimizers
+    (default 800); ``pop_size`` overrides the population derived from it.
+    Delay limits enter through constrained domination, and the returned best
+    is the feasible-first design over every evaluation.
     """
     # Save external problem before local variable shadows it
     _external_problem = problem
@@ -141,9 +170,12 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None, circuit_mo
     print("4目标: SNM, Power, Area, Delay")
     print("=" * 70)
     
-    # NSGA-II parameters
-    num_of_generations = max_iter if max_iter is not None else 800
-    num_of_individuals = 1200
+    # NSGA-II parameters: population and generations that fit the evaluation budget
+    budget = max_iter if max_iter is not None else 800
+    num_of_individuals, num_of_generations = nsga2_schedule(budget, pop_size)
+    print(f"Budget {budget}: population {num_of_individuals}, generations {num_of_generations} "
+          f"({num_of_individuals * (num_of_generations + 1)} evaluations)")
+    tracker = BestTracker()
     
     gen_unused_cells = (circuit_mode == 1)
     
@@ -264,6 +296,9 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None, circuit_mo
             max_power = result.get("max_power", 0)
             if min_snm > 0 and max_power > 0 and area > 0 and max_delay > 0:
                 fom = np.log10(min_snm / (max_power * np.sqrt(area) * max_delay))
+            result["merit"] = fom
+            result["num_arrays"] = num_arrays
+        tracker.offer(dict(params_dict, rows=rows, cols=cols), constraints, result, success)
         
         if success and result:
             min_snm = result.get("min_snm", 0.0)
@@ -318,22 +353,27 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None, circuit_mo
         _append_iteration_csv(record)
         return nsga_objectives, constraints, result, success
 
-    last_eval_params = {'params': None, 'results': None}
-    
-    def get_objectives_for_params(row_idx, col_idx, pu_width_norm, pd_width_norm, pg_width_norm, length_norm, pd_model_idx, pg_model_idx, pmos_idx):
-        params_key = (int(row_idx), int(col_idx), pu_width_norm, pd_width_norm, pg_width_norm, length_norm, int(pd_model_idx), int(pg_model_idx), int(pmos_idx))
-        if last_eval_params['params'] == params_key:
-            return last_eval_params['results']
-        
-        objectives, constraints, result, success = evaluate_joint(
-            row_idx, col_idx, pu_width_norm, pd_width_norm, pg_width_norm, length_norm, pd_model_idx, pg_model_idx, pmos_idx
-        )
-        
-        results = objectives
-            
-        last_eval_params['params'] = params_key
-        last_eval_params['results'] = results
-        return results
+    # Every design is simulated once; objectives, violation and the Pareto
+    # report all read this cache.
+    eval_cache = {}
+
+    def _internal_key(row_idx, col_idx, pu_width_norm, pd_width_norm, pg_width_norm, length_norm, pd_model_idx, pg_model_idx, pmos_idx):
+        return (int(row_idx), int(col_idx), round(float(pu_width_norm), 10), round(float(pd_width_norm), 10),
+                round(float(pg_width_norm), 10), round(float(length_norm), 10),
+                int(pd_model_idx), int(pg_model_idx), int(pmos_idx))
+
+    def evaluate_cached(*features):
+        key = _internal_key(*features)
+        if key not in eval_cache:
+            eval_cache[key] = evaluate_joint(*features)
+        return eval_cache[key]
+
+    def get_objectives_for_params(*features):
+        return evaluate_cached(*features)[0]
+
+    def violation_of(*features):
+        _, constraints, result, success = evaluate_cached(*features)
+        return constraint_violation(constraints) if success and result else float('inf')
 
     def f1_snm(row_idx, col_idx, pu_width_norm, pd_width_norm, pg_width_norm, length_norm, pd_model_idx, pg_model_idx, pmos_idx):
         return get_objectives_for_params(row_idx, col_idx, pu_width_norm, pd_width_norm, pg_width_norm, length_norm, pd_model_idx, pg_model_idx, pmos_idx)[0]
@@ -377,10 +417,14 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None, circuit_mo
                 _area = result_ret.get('area', 0.0)
                 _max_delay = max(result_ret.get('read_delay', 0), result_ret.get('write_delay', 0))
                 objs = [-_min_snm, _max_power, _area, _max_delay]
+                _violation = constraint_violation(constraints_ret)
             else:
                 objs = [0.0, 10.0, 5e-6, 5e-8]
-            _ext_results_cache[key] = (objs, result_ret, success_ret)
-            return (objs, result_ret, success_ret)
+                _violation = float('inf')
+            tracker.offer(_ext_param_space.convert_params(torch.tensor(x, dtype=torch.float32)),
+                          constraints_ret, result_ret, success_ret)
+            _ext_results_cache[key] = (objs, result_ret, success_ret, _violation)
+            return _ext_results_cache[key]
 
         _ext_obj_cache = {'key': None, 'objs': None}
 
@@ -389,7 +433,7 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None, circuit_mo
             key = tuple(round(v, 10) for v in x)
             if _ext_obj_cache['key'] == key:
                 return _ext_obj_cache['objs']
-            objs, _, _ = _eval_ext_full(*args)
+            objs = _eval_ext_full(*args)[0]
             _ext_obj_cache['key'] = key
             _ext_obj_cache['objs'] = objs
             return objs
@@ -398,6 +442,7 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None, circuit_mo
         f2_power = lambda *a: _eval_ext_objs(*a)[1]
         f3_area = lambda *a: _eval_ext_objs(*a)[2]
         f4_delay = lambda *a: _eval_ext_objs(*a)[3]
+        violation_of = lambda *a: _eval_ext_full(*a)[3]
 
         print(f"\n使用外部参数空间（包含外围电路优化），维度: {_total_dim}")
 
@@ -408,7 +453,8 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None, circuit_mo
         variables_type=variables_type,
         expand=True,
         same_range=False,
-        default_features=default_features
+        default_features=default_features,
+        violation=violation_of,
     )
     
     evolution = Evolution(
@@ -438,11 +484,7 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None, circuit_mo
             rows = params.get('rows', 0)
             cols = params.get('cols', 0)
             num_arrays = arch_space.total_bits // (rows * cols) if rows and cols and rows * cols > 0 else 0
-            _cache_key = tuple(round(float(v), 10) for v in state)
-            if _cache_key in _ext_results_cache:
-                _, result, _ = _ext_results_cache[_cache_key]
-            else:
-                _, result, _ = _eval_ext_full(*state)
+            _, result, _, _violation = _eval_ext_full(*state)
         else:
             # 内部9维: PD/PG 模型独立解码
             row_idx = int(state[0])
@@ -452,9 +494,8 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None, circuit_mo
             num_arrays = arch_space.total_bits // (rows * cols)
             x_tensor = torch.tensor([state[2], state[3], state[4], state[5], state[6], state[7], state[8]], dtype=torch.float32)
             params = param_space.convert_params(x_tensor, categorical_indices=True)
-            _, _, result, _ = evaluate_joint(
-                state[0], state[1], state[2], state[3], state[4], state[5], state[6], state[7], state[8]
-            )
+            _, _, result, _ = evaluate_cached(*state)
+            _violation = violation_of(*state)
         
         min_snm = result.get('min_snm', 0) if result else 0
         max_power = result.get('max_power', 0) if result else 0
@@ -477,11 +518,13 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None, circuit_mo
             'min_snm': min_snm,
             'max_power': max_power,
             'area': area,
-            'max_delay': max_delay
+            'max_delay': max_delay,
+            'constraint_violation': _violation,
+            'feasible': _violation == 0.0,
         }
         # 添加外围电路参数
         for pk in PERIPHERAL_ALL_KEYS:
-            sol_dict[pk] = _peripheral_defaults.get(pk, "")
+            sol_dict[pk] = params.get(pk, _peripheral_defaults.get(pk, ""))
         pareto_solutions.append(sol_dict)
         
     csv_path = output_dir / f"pareto_solutions_{timestamp}.csv"
@@ -490,7 +533,7 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None, circuit_mo
         "pg_width", "pd_width", "pu_width", "length",
         "pd_model_name", "pg_model_name", "nmos_model_name", "pmos_model_name",
     ] + list(PERIPHERAL_ALL_KEYS) + [
-        "min_snm", "max_power", "area", "max_delay",
+        "min_snm", "max_power", "area", "max_delay", "constraint_violation", "feasible",
     ]
     with open(csv_path, "w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
@@ -500,36 +543,19 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None, circuit_mo
             
     print(f"NSGA-II pareto CSV saved to: {csv_path}")
     
-    # Pick best solution by FoM for experiment.py compatibility
-    _best_sol = None
-    _best_fom = -1e9
-    for _s in pareto_solutions:
-        _snm = _s.get('min_snm', 0)
-        _pwr = _s.get('max_power', 0)
-        _ar = _s.get('area', 0)
-        _dl = _s.get('max_delay', 0)
-        if _snm > 0 and _pwr > 0 and _ar > 0 and _dl > 0:
-            _f = np.log10(_snm / (_pwr * np.sqrt(_ar) * _dl))
-            if _f > _best_fom:
-                _best_fom = _f
-                _best_sol = _s
-
-    _best_params = None
-    _best_result = None
-    if _best_sol:
-        _best_params = {k: _best_sol.get(k) for k in ['rows', 'cols', 'pu_width', 'pd_width', 'pg_width', 'length', 'pd_model_name', 'pg_model_name', 'nmos_model_name', 'pmos_model_name']}
-        _best_result = {'min_snm': _best_sol.get('min_snm'), 'max_power': _best_sol.get('max_power'), 'area': _best_sol.get('area'), 'max_delay': _best_sol.get('max_delay'), 'read_delay': _best_sol.get('max_delay'), 'write_delay': _best_sol.get('max_delay')}
-
-    return {
+    # Feasible-first best over every evaluation (the Pareto front above is
+    # constrained, so it holds only feasible designs whenever one exists).
+    print(f"NSGA-II: {tracker.summary()}")
+    best = tracker.as_result(len(eval_cache) if not _use_external else len(_ext_results_cache))
+    best.update({
         'algorithm': 'NSGA-II',
         'is_multiobjective': True,
         'pareto_solutions': pareto_solutions,
         'num_solutions': len(pareto_solutions),
-        'iteration': num_of_generations,
-        'params': _best_params,
-        'merit': _best_fom if _best_fom > -1e9 else None,
-        'result': _best_result,
-    }
+        'generations': num_of_generations,
+        'population': num_of_individuals,
+    })
+    return best
 
 if __name__ == "__main__":
     import argparse

@@ -40,8 +40,11 @@ class MOEAD:
 
         self.Z = []
 
+        # External archive (copies): producing subproblem, objectives, features, violation
         self.EP_X_ID = []
         self.EP_X_FV = []
+        self.EP_X_FEAT = []
+        self.EP_X_CV = []
 
         # 权重文件路径 - 保存在size_optimization/vector_csv_file/
         current_dir = os.path.dirname(os.path.abspath(__file__))
@@ -93,16 +96,12 @@ class MOEAD:
         return EP_X_ID
 
     def get_pareto_front(self):
-        """获取Pareto前沿的解"""
-        states = []
-        objectives = []
+        """Archived (constrained) non-dominated solutions as (features, objectives)."""
+        return [f[:] for f in self.EP_X_FEAT], [o[:] for o in self.EP_X_FV]
 
-        for idx in self.EP_X_ID:
-            individual = self.Pop[idx]
-            states.append(individual.features[:])
-            objectives.append(individual.objectives[:])
-
-        return states, objectives
+    def get_pareto_violations(self):
+        """Constraint violation of each archived solution (0 = feasible)."""
+        return list(self.EP_X_CV)
 
     def save_results(self, output_file='moead_pareto_solutions.txt'):
         """保存Pareto前沿结果"""

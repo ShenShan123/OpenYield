@@ -42,8 +42,18 @@ sys.path.append(project_root)
 # Import utilities from exp_utils
 from size_optimization.exp_utils import (
     seed_set, create_directories, evaluate_sram, ModifiedSRAMParameterSpace,
-    get_default_normalized_vector
+    get_default_normalized_vector, BestTracker, constraint_violation,
 )
+
+
+def _signed_margin(constraints, result, success):
+    """Largest signed relative delay slack (<= 0 feasible); inf for a failed evaluation."""
+    if not success or not result:
+        return float('inf')
+    slack = result.get('delay_slack')
+    if slack:
+        return float(max(slack))
+    return constraint_violation(constraints)
 from utils import estimate_bitcell_area
 
 # Import MOBO module
@@ -56,7 +66,10 @@ from bayesian_optimizer import BayesianOptimizer
 # 我们可以复用 moead.py 中的 Problem 定义，或者在这里定义一个简单的类
 
 class Problem:
-    def __init__(self, objectives, num_of_variables, variables_range, variables_type=None, expand=True, same_range=False, default_features=None):
+    def __init__(self, objectives, num_of_variables, variables_range, variables_type=None, expand=True, same_range=False, default_features=None,
+                 constraint=None):
+        # ``constraint(*features)``: signed margin, <= 0 feasible (see BayesianOptimizer)
+        self.constraint = constraint
         self.objectives = objectives
         self.num_of_variables = num_of_variables
         self.variables_range = variables_range
@@ -97,8 +110,12 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None, circuit_mo
     
     Parameters:
         config_path: Path to SRAM configuration file
-        problem: Problem object tuple (parameter_space, eval_fn, constraints_fn) from experiment.py (not used directly here)
-        max_iter: Maximum number of iterations
+        problem: Problem object tuple (parameter_space, eval_fn, constraints_fn) from experiment.py
+        max_iter: Evaluation budget (initial samples + BO iterations)
+
+    Delay limits enter through a feasibility GP that weights EHVI and a
+    feasible Pareto front; the returned best is the feasible-first design
+    over every evaluation.
         circuit_mode: Circuit simulation mode
                      1 = Real Circuit
                      2 = Equivalent Model
@@ -113,6 +130,7 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None, circuit_mo
     create_directories()
     
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    tracker = BestTracker()
     # MOBO特定参数
     n_iterations = max_iter if max_iter is not None else 50
     n_initial = min(20, n_iterations // 2) # 初始采样
@@ -167,8 +185,12 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None, circuit_mo
                 objs = [-_min_snm, _max_power, _area, _max_delay]
             else:
                 objs = [0.0, 10.0, 5e-6, 5e-8]
-            _ext_results_cache[key] = (objs, result_ret, success_ret)
-            return (objs, result_ret, success_ret)
+            tracker.offer(_ext_param_space.convert_params(torch.tensor(x, dtype=torch.float32)),
+                          constraints_ret, result_ret, success_ret)
+            _ext_results_cache[key] = (objs, result_ret, success_ret,
+                                       _signed_margin(constraints_ret, result_ret, success_ret),
+                                       constraint_violation(constraints_ret) if success_ret and result_ret else float('inf'))
+            return _ext_results_cache[key]
 
         _ext_obj_cache = {'key': None, 'objs': None}
 
@@ -177,7 +199,7 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None, circuit_mo
             key = tuple(round(v, 10) for v in x)
             if _ext_obj_cache['key'] == key:
                 return _ext_obj_cache['objs']
-            objs, _, _ = _eval_ext_full(*args)
+            objs = _eval_ext_full(*args)[0]
             _ext_obj_cache['key'] = key
             _ext_obj_cache['objs'] = objs
             return objs
@@ -186,6 +208,8 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None, circuit_mo
         f2_power = lambda *a: _eval_ext_objs(*a)[1]
         f3_area  = lambda *a: _eval_ext_objs(*a)[2]
         f4_delay = lambda *a: _eval_ext_objs(*a)[3]
+        margin_of = lambda *a: _eval_ext_full(*a)[3]
+        violation_of = lambda *a: _eval_ext_full(*a)[4]
 
         print(f"\n使用外部参数空间（包含外围电路优化），维度: {_total_dim}")
 
@@ -291,6 +315,9 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None, circuit_mo
                 _mp = result.get("max_power", 0)
                 if _ms > 0 and _mp > 0 and _a > 0 and _md > 0:
                     fom = np.log10(_ms / (_mp * np.sqrt(_a) * _md))
+                result["merit"] = fom
+                result["num_arrays"] = num_arrays
+            tracker.offer(dict(params_dict, rows=rows, cols=cols), constraints, result, success)
 
             record = {
                 "iteration": iteration_num, "fom": fom, "success": success,
@@ -325,14 +352,27 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None, circuit_mo
             _append_iteration_csv(record)
             return objectives, constraints, result, success
 
-        # 缓存机制
-        last_eval_params = {'params': None, 'results': None}
+        # 缓存机制: every design is simulated once; objectives, the feasibility
+        # margin and the Pareto report all read this cache.
+        eval_cache = {}
+
+        def evaluate_cached(*features):
+            key = (int(features[0]), int(features[1])) + tuple(round(float(v), 10) for v in features[2:6]) + \
+                tuple(int(v) for v in features[6:9])
+            if key not in eval_cache:
+                eval_cache[key] = evaluate_joint(*features)
+            return eval_cache[key]
+
+        def margin_of(*features):
+            _, constraints, result, success = evaluate_cached(*features)
+            return _signed_margin(constraints, result, success)
+
+        def violation_of(*features):
+            _, constraints, result, success = evaluate_cached(*features)
+            return constraint_violation(constraints) if success and result else float('inf')
 
         def get_objectives_for_params(row_idx, col_idx, pu_w, pd_w, pg_w, l_n, pd_i, pg_i, pm_i):
-            params_key = (int(row_idx), int(col_idx), pu_w, pd_w, pg_w, l_n, int(pd_i), int(pg_i), int(pm_i))
-            if last_eval_params['params'] == params_key:
-                return last_eval_params['results']
-            objectives, constraints, result, success = evaluate_joint(
+            objectives, constraints, result, success = evaluate_cached(
                 row_idx, col_idx, pu_w, pd_w, pg_w, l_n, pd_i, pg_i, pm_i
             )
             if success and result:
@@ -344,8 +384,6 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None, circuit_mo
                 ]
             else:
                 results = [0.0, 10.0, 5e-6, 5e-8]
-            last_eval_params['params'] = params_key
-            last_eval_params['results'] = results
             return results
 
         f1_snm   = lambda *a: get_objectives_for_params(*a)[0]
@@ -372,6 +410,7 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None, circuit_mo
         expand=True,
         same_range=False,
         default_features=default_features,
+        constraint=margin_of,
     )
 
     mobo = BayesianOptimizer(
@@ -396,11 +435,7 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None, circuit_mo
             params = _ext_param_space.convert_params(torch.tensor(state, dtype=torch.float32))
             rows = params.get('rows', 0)
             cols = params.get('cols', 0)
-            _cache_key = tuple(round(float(v), 10) for v in state)
-            if _cache_key in _ext_results_cache:
-                _, result, _ = _ext_results_cache[_cache_key]
-            else:
-                _, result, _ = _eval_ext_full(*state)
+            result = _eval_ext_full(*state)[1]
         else:
             row_idx = int(state[0])
             col_idx = int(state[1])
@@ -411,9 +446,7 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None, circuit_mo
                 dtype=torch.float32,
             )
             params = param_space.convert_params(x_tensor, categorical_indices=True)
-            _, _, result, _ = evaluate_joint(
-                state[0], state[1], state[2], state[3], state[4], state[5], state[6], state[7], state[8]
-            )
+            _, _, result, _ = evaluate_cached(*state)
 
         min_snm = result.get('min_snm', 0) if result else 0
         max_power = result.get('max_power', 0) if result else 0
@@ -433,6 +466,8 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None, circuit_mo
             'pmos_model_name': params.get("pmos_model_name"),
             'min_snm': min_snm, 'max_power': max_power,
             'area': area, 'max_delay': max_delay,
+            'constraint_violation': violation_of(*state),
+            'feasible': violation_of(*state) == 0.0,
         }
         pareto_solutions.append(sol)
 
@@ -441,7 +476,7 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None, circuit_mo
         "solution_id", "rows", "cols",
         "pg_width", "pd_width", "pu_width", "length",
         "pd_model_name", "pg_model_name", "nmos_model_name", "pmos_model_name",
-        "min_snm", "max_power", "area", "max_delay",
+        "min_snm", "max_power", "area", "max_delay", "constraint_violation", "feasible",
     ]
     with open(csv_path, "w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
@@ -451,13 +486,15 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None, circuit_mo
 
     print(f"MOBO pareto CSV saved to: {csv_path}")
 
-    return {
+    print(f"MOBO: {tracker.summary()}")
+    best = tracker.as_result(len(_ext_results_cache) if _use_external else len(eval_cache))
+    best.update({
         'algorithm': 'MOBO',
         'is_multiobjective': True,
         'pareto_solutions': pareto_solutions,
         'num_solutions': len(pareto_solutions),
-        'iteration': n_iterations,
-    }
+    })
+    return best
 
 if __name__ == "__main__":
     import argparse
