@@ -941,6 +941,11 @@ class CompositeSRAMParameterSpace:
                   f"(bitcell={self.bitcell_dim}, peripheral变量={self.peripheral_dim}, "
                   f"peripheral常量={len(self.peripheral_constant_defs)})")
 
+    @property
+    def dim(self):
+        """Number of normalised search dimensions, as JointParameterSpace reports."""
+        return self.total_dim
+
     def _setup_legacy_attributes(self):
         """Forward legacy attributes from the bitcell space."""
         for attr in ("base_pd_width", "base_pu_width", "base_pg_width", "base_length_nm"):
