@@ -9,6 +9,7 @@ import os
 import sys
 import time
 import numpy as np
+import torch
 import warnings
 import csv
 from pathlib import Path
@@ -144,7 +145,6 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None, circuit_mo
                      and isinstance(_external_problem, (tuple, list))
                      and len(_external_problem) >= 2)
 
-    import torch
 
     print("=" * 70)
     print("SRAM Joint Multi-Objective Optimization using MOBO")

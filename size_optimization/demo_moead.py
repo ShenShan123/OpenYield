@@ -241,7 +241,6 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None, circuit_mo
         """
         # 将[0,1]标准化参数映射到物理范围
         # convert_params期望: [pu, pd, pg, length, nmos_pd_idx, nmos_pg_idx, pmos_pu_idx]
-        import torch
         x_norm = torch.tensor([
             pu_width_norm,    # pmos_width[pu]
             pd_width_norm,    # nmos_width[pd]
@@ -621,7 +620,6 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None, circuit_mo
     print(f"总评估次数: {len(evaluation_cache)} (已缓存避免重复)")
 
     for i, (state, obj_vals) in enumerate(zip(states[:5], objectives[:5])):
-        import torch
         if _use_external:
             params = _ext_param_space.convert_params(torch.tensor(state, dtype=torch.float32))
             rows = params.get("rows", 0)
@@ -672,7 +670,6 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None, circuit_mo
     if len(states) > 0 and len(objectives) > 0:
         # 构建所有Pareto解的详细信息
         pareto_solutions = []
-        import torch
 
         for idx, (state, obj) in enumerate(zip(states, objectives)):
             if _use_external:

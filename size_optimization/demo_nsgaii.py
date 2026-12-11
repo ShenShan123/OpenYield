@@ -250,7 +250,6 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None, circuit_mo
             writer.writerow({k: record.get(k, "") for k in iteration_csv_fields})
             
     def evaluate_joint(row_idx, col_idx, pu_width_norm, pd_width_norm, pg_width_norm, length_norm, pd_model_idx, pg_model_idx, pmos_idx):
-        import torch
         x_norm = torch.tensor([
             pu_width_norm, pd_width_norm, pg_width_norm, length_norm,
             pd_model_idx, pg_model_idx, pmos_idx
@@ -472,7 +471,6 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None, circuit_mo
     # output_dir.mkdir(parents=True, exist_ok=True)
     
     pareto_solutions = []
-    import torch
     
     # pareto_front 是 Individual 对象列表
     for idx, ind in enumerate(pareto_front):
