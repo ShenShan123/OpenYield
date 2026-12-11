@@ -28,7 +28,8 @@ from size_optimization.exp_utils import (
     CompositeSRAMParameterSpace,
     get_default_normalized_vector,
     get_composite_initial_params,
-    estimate_scaled_total_area,
+    BestTracker,
+    search_merit,
 )
 
 warnings.filterwarnings("ignore")
@@ -96,11 +97,13 @@ class CMAESOptimizer:
         x0 = [0.5] * self.dim
         self.es = cma.CMAEvolutionStrategy(x0, sigma0, opts)
 
-        # Best tracking
-        self.best_merit = float("-inf")
-        self.best_params = None
-        self.best_result = None
+        # Feasible-first incumbent
+        self.tracker = BestTracker()
         self.total_evals = 0
+
+    @property
+    def best_merit(self):
+        return self.tracker.merit
 
     def run(self, eval_fn, max_iter):
         """Run CMA-ES optimisation for max_iter function evaluations."""
@@ -123,19 +126,9 @@ class CMAESOptimizer:
 
                 objectives, constraints, result, success = eval_fn(params)
                 self.total_evals += 1
-
-                if success and result:
-                    merit = result.get("merit", float("-inf"))
-                    # CMA-ES minimises → negate merit
-                    fitness_values.append(-merit)
-
-                    if merit > self.best_merit:
-                        self.best_merit = merit
-                        self.best_params = params
-                        self.best_result = result
-                else:
-                    # Penalty for failed simulations
-                    fitness_values.append(1e6)
+                self.tracker.offer(params, constraints, result, success, x=x_clipped)
+                # CMA-ES minimises the negated delay-penalized merit
+                fitness_values.append(-search_merit(success, result, constraints))
 
             # A partial final batch contributes observations without a covariance update.
             if len(solutions) == len(population):
@@ -148,13 +141,8 @@ class CMAESOptimizer:
                 f"time={t1 - t0:.1f}s"
             )
 
-        return {
-            "params": self.best_params,
-            "merit": self.best_merit,
-            "fom": self.best_merit,
-            "result": self.best_result,
-            "iteration": self.total_evals,
-        }
+        print(f"  CMA-ES: {self.tracker.summary()}")
+        return self.tracker.as_result(self.total_evals)
 
 
 # ---------------------------------------------------------------------------
@@ -193,8 +181,9 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=400, **kwargs):
         parameter_space,
         sigma0=0.3,
         popsize=None,    # auto from dimension
-        seed=None,
+        seed=int(np.random.randint(1, 2**31 - 1)),  # reproducible under seed_set
     )
+    optimizer.tracker.offer(initial_params, constraints, initial_result, success)
     ret = optimizer.run(eval_fn, max_iter=max_iter)
 
     # Output

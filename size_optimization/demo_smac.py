@@ -34,8 +34,8 @@ sys.path.append(project_root)
 from size_optimization.exp_utils import (
     seed_set, create_directories, evaluate_sram, ModifiedSRAMParameterSpace,
     CompositeSRAMParameterSpace,
-    BaseOptimizer, get_default_initial_params, run_initial_evaluation,
-    get_default_normalized_vector, get_composite_initial_params,
+    BaseOptimizer, get_default_initial_params,
+    get_default_normalized_vector, get_composite_initial_params, search_merit,
 )
 
 
@@ -103,30 +103,26 @@ class SMACOptimizer(BaseOptimizer):
         end_time = time.time()
         print(f"评估用时: {end_time - start_time:.2f} 秒")
 
+        # Record every evaluation; the incumbent is chosen feasible-first.
+        # 记录每次评估；最优解按可行优先选择
+        improved_before = self.best_params
+        self.observe(x.numpy(), objectives, constraints, result, success, self.evaluation_count, "SMAC")
+        self.evaluation_count += 1
         if success and result:
             merit = result['merit']
-
-            # Record results
-            # 记录结果
-            self.observe(x.numpy(), objectives, constraints, result, success, self.evaluation_count, "SMAC")
-
-            print(f"Merit: {merit:.6e}")
+            print(f"Merit: {merit:.6e}, constraints: {constraints}")
             print(f"SNM: Hold={result['hold_snm']:.6f}, Read={result['read_snm']:.6f}, Write={result['write_snm']:.6f}")
             print(f"Delay: Read={result['read_delay']*1e12:.2f}ps, Write={result['write_delay']*1e12:.2f}ps")
             print(f"Power: Read={result['read_power']:.2e}W, Write={result['write_power']:.2e}W")
             print(f"Area: {result['area']*1e12:.2f} µm²")
 
-            if merit > self.best_merit:
-                print(f"发现新的最优解: {merit:.6e}")
-
-            # SMAC minimizes, so return negative Merit
-            # SMAC是最小化，所以返回负Merit
-            self.evaluation_count += 1
-            return -merit
+            if self.best_params is not improved_before:
+                print(f"发现新的最优解: {self.tracker.summary()}")
         else:
             print("仿真失败！")
-            self.evaluation_count += 1
-            return 1e6  # Large penalty for failed simulations
+        # SMAC minimizes the negated delay-penalized merit
+        # SMAC最小化带延迟约束惩罚的负Merit
+        return -search_merit(success, result, constraints)
 
     def run_optimization(self, max_iter=400):
         """
@@ -143,6 +139,7 @@ class SMACOptimizer(BaseOptimizer):
             deterministic=True,
             n_trials=max_iter,
             seed=1,
+            output_directory=Path(project_root) / "size_optimization" / "smac3_output",
         )
 
         # Initialize SMAC
@@ -161,22 +158,10 @@ class SMACOptimizer(BaseOptimizer):
         print(f"\nSMAC优化完成，共进行{self.evaluation_count}次评估")
         print(f"最终配置: {incumbent}")
 
-        # Return best results
-        # 返回最佳结果
-        if self.best_merit != float('-inf'):
-            return {
-                'params': self.best_params,
-                'merit': self.best_merit,
-                'result': self.best_result,
-                'iteration': self.evaluation_count
-            }
-        else:
-            return {
-                'params': None,
-                'merit': None,
-                'result': None,
-                'iteration': -1
-            }
+        # Return the feasible-first best result
+        # 返回可行解优先的最佳结果
+        print(self.tracker.summary())
+        return self.tracker.as_result(self.evaluation_count)
 
 
 def main(config_path="config_sram.yaml", problem=None, max_iter=None):
@@ -207,42 +192,21 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None):
     print("Running initial point simulation to get baseline performance...")
     print("运行初始点仿真以获得基准性能...")
 
-    # Run initial evaluation
-    # 运行初始评估
-    if external_eval_fn is None:
-        initial_result, initial_params = run_initial_evaluation(initial_params)
+    # Evaluate the initial design once; it competes for the incumbent.
+    # 评估一次初始设计，并参与最优解比较
+    eval_func = external_eval_fn if external_eval_fn is not None else evaluate_sram
+    objectives, constraints, initial_result, success = eval_func(initial_params)
+    if success and initial_result:
+        print("Initial point simulation successful!")
+        print("初始点仿真成功！")
+        print(f"Initial merit: {initial_result['merit']:.6e}, constraints: {constraints}")
     else:
-        # When external eval is provided, evaluate initial params using it
-        # 若提供外部评估函数，使用其评估初始参数
-        objectives, constraints, direct_result, success = external_eval_fn(initial_params)
-        # Convert to formatted result expected by BaseOptimizer
-        if success and direct_result:
-            formatted_result = {
-                'hold_snm': {'success': True, 'snm': direct_result['hold_snm']},
-                'read_snm': {'success': True, 'snm': direct_result['read_snm']},
-                'write_snm': {'success': True, 'snm': direct_result['write_snm']},
-                'read': {'success': True, 'delay': direct_result['read_delay'], 'power': abs(direct_result['read_power'])},
-                'write': {'success': True, 'delay': direct_result['write_delay'], 'power': abs(direct_result['write_power'])}
-            }
-            initial_result = formatted_result
-        else:
-            initial_result = None
-
-    if initial_result:
-        print(f"Initial point simulation successful!")
-        print(f"初始点仿真成功！")
-        print(f"SNM: Hold={initial_result['hold_snm']['snm']:.4f}, Read={initial_result['read_snm']['snm']:.4f}, Write={initial_result['write_snm']['snm']:.4f}")
-        print(f"Delay: Read={initial_result['read']['delay']*1e12:.2f}ps, Write={initial_result['write']['delay']*1e12:.2f}ps")
-        print(f"Power: Read={initial_result['read']['power']:.2e}W, Write={initial_result['write']['power']:.2e}W")
+        print("Warning: initial point simulation failed")
 
     # Create SMAC optimizer
     # 创建SMAC优化器
-    optimizer = SMACOptimizer(
-        parameter_space,
-        initial_result=initial_result,
-        initial_params=initial_params,
-        evaluate_backend=external_eval_fn
-    )
+    optimizer = SMACOptimizer(parameter_space, evaluate_backend=external_eval_fn)
+    optimizer.seed_initial(initial_params, constraints, initial_result, success)
 
     # Run SMAC optimization
     # 运行SMAC优化

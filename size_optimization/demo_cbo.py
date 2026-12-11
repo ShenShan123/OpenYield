@@ -16,9 +16,8 @@ from botorch.models import SingleTaskGP
 from botorch.models.model_list_gp_regression import ModelListGP
 from botorch.fit import fit_gpytorch_model
 from botorch.acquisition import ConstrainedExpectedImprovement
-from botorch.acquisition.multi_objective.monte_carlo import qExpectedHypervolumeImprovement
+from botorch.models.transforms.outcome import Standardize
 from botorch.optim import optimize_acqf
-from botorch.utils.multi_objective.box_decompositions.non_dominated import NondominatedPartitioning
 from botorch.utils.transforms import normalize, unnormalize
 from gpytorch.mlls import ExactMarginalLogLikelihood
 from gpytorch.mlls.sum_marginal_log_likelihood import SumMarginalLogLikelihood
@@ -47,8 +46,8 @@ from size_optimization.exp_utils import (
     seed_set, create_directories, evaluate_sram, ModifiedSRAMParameterSpace,
     CompositeSRAMParameterSpace,
     plot_merit_history,
-    plot_pareto_frontier, get_default_normalized_vector, estimate_scaled_total_area,
-    get_composite_initial_params,
+    plot_pareto_frontier, get_default_normalized_vector,
+    get_composite_initial_params, BestTracker,
 )
 
 warnings.filterwarnings('ignore')
@@ -104,8 +103,38 @@ class SRAMParameterSpace:
 
 # Constrained optimizer
 # 约束优化器
+def _signed_slacks(result, constraints):
+    """Signed relative delay slacks (<= 0 when a limit is met).
+
+    The evaluators publish them as ``result['delay_slack']``; the clipped
+    ``constraints`` are the fallback for backends that do not.
+    """
+    slack = result.get('delay_slack') if result else None
+    if slack is not None and len(slack) == len(constraints):
+        return [float(v) for v in slack]
+    return [float(c) for c in constraints]
+
+
+def _default_x(parameter_space, dim):
+    """Normalized vector of the YAML default design, or None when unavailable."""
+    space = getattr(parameter_space, '_modified_space', None) or parameter_space
+    try:
+        if hasattr(space, 'get_default_normalized_vector'):
+            vec = space.get_default_normalized_vector()
+        else:
+            vec = get_default_normalized_vector(space)
+    except Exception:
+        return None
+    if not vec or len(vec) != dim:
+        return None
+    return torch.tensor(vec, dtype=torch.float32).clamp(0.0, 1.0)
+
+
 class ConstrainedBayesianOptimizer:
-    def __init__(self, parameter_space, num_objectives=4, num_constraints=2, initial_result=None, initial_params=None):
+    """Constrained EI over the raw merit with GP models of the signed delay slacks."""
+
+    def __init__(self, parameter_space, num_objectives=4, num_constraints=2, initial_result=None, initial_params=None,
+                 min_train=30):
         """
         Initialize constrained Bayesian optimizer
         初始化约束贝叶斯优化器
@@ -115,12 +144,14 @@ class ConstrainedBayesianOptimizer:
         self.dim = self.bounds.shape[1]
         self.num_objectives = num_objectives
         self.num_constraints = num_constraints
+        # Successful observations needed before the GP-based acquisition starts
+        self.min_train = int(min_train)
 
-        # Initialize training data
-        # 初始化训练数据
+        # GP training data: merit (maximized) and signed slacks (feasible when <= 0)
+        # 训练数据
         self.train_x = torch.zeros((0, self.dim))
-        self.train_obj = torch.zeros((0, self.num_objectives))
-        self.train_con = torch.zeros((0, self.num_constraints))
+        self.train_merit = torch.zeros((0, 1))
+        self.train_slack = torch.zeros((0, self.num_constraints))
 
         # Record all evaluation results
         # 记录所有评估结果
@@ -129,192 +160,134 @@ class ConstrainedBayesianOptimizer:
         self.all_constraints = []
         self.all_results = []
         self.all_success = []
-        self.pareto_front = []
-
-        # Initialize Merit tracking
-        # 初始化Merit跟踪
         self.all_merit = []
 
-        # Set initial feasible point Merit and results
-        # 设置初始可行点Merit和结果
-        if initial_result:
-            # Extract values from initial result
-            # 从初始结果中提取值
-            initial_min_snm = min(
-                initial_result['hold_snm']['snm'],
-                initial_result['read_snm']['snm'],
-                initial_result['write_snm']['snm']
-            )
-            initial_max_power = max(
-                initial_result['read']['power'],
-                initial_result['write']['power']
-            )
-            initial_max_delay = max(
-                initial_result['read']['delay'],
-                initial_result['write']['delay']
-            )
+        self.initial_merit = initial_result.get('merit') if initial_result else None
 
-            # Calculate area using initial parameters
-            # 使用初始参数计算面积
-            if initial_params:
-                initial_area = estimate_scaled_total_area(initial_params)
-                self.initial_merit = np.log10(initial_min_snm / (initial_max_power * np.sqrt(initial_area) * initial_max_delay))
-                print(f"Initial Merit: {self.initial_merit:.6e}")
-
-        # Initialize Merit tracking state
-        # 初始化Merit跟踪状态
-        self.best_merit = float('-inf')
-        self.best_params = None
-        self.best_result = None
+        # Feasible-first incumbent
+        # 可行优先的最佳结果
+        self.tracker = BestTracker()
 
         # Initialize history data
         # 初始化历史数据
         self.iteration_history = []
         self.best_history = []
 
+    @property
+    def best_merit(self):
+        return self.tracker.merit
+
+    @property
+    def best_params(self):
+        return self.tracker.params
+
+    @property
+    def best_result(self):
+        return self.tracker.result
+
     def suggest(self, n_suggestions=1):
         """
         Generate next batch of points to evaluate
         生成下一批要评估的点
         """
-        # 增强：在成功样本较少时加大准随机探索阈值
-        if len(self.train_x) < 30:
+        if len(self.train_x) < max(2, self.min_train):
             print(f"Training set size: {len(self.train_x)}, using quasi-random sequence")
             print(f"训练集大小: {len(self.train_x)}, 使用准随机序列")
-
-            soboleng = torch.quasirandom.SobolEngine(dimension=self.dim, scramble=True)
-
-            # Add debug information
-            # 添加调试信息
+            soboleng = torch.quasirandom.SobolEngine(dimension=self.dim, scramble=True,
+                                                     seed=int(torch.randint(0, 2**31 - 1, (1,)).item()))
             points = soboleng.draw(n_suggestions)
-            print(f"Generated points: {points.tolist()}")
-            print(f"生成的点: {points.tolist()}")
-
-            # Ensure not returning all-zero vector
-            # 确保不返回全零向量
             if torch.allclose(points, torch.zeros_like(points), atol=1e-3):
-                print("Detected all-zero vector, switching to uniform random generation")
-                print("检测到全零向量，切换到均匀随机生成")
                 points = torch.rand(n_suggestions, self.dim)
-
             return points
-        else:
-            # Use multi-objective Bayesian optimization (qEHVI)
-            # 使用多目标贝叶斯优化 (qEHVI)
-            try:
-                # Build independent GP for each objective
-                # 为每个目标构建独立GP
-                models = []
-                for i in range(self.num_objectives):
-                    gp_i = SingleTaskGP(self.train_x, self.train_obj[:, i:i+1])
-                    models.append(gp_i)
-                model = ModelListGP(*models)
-                mll = SumMarginalLogLikelihood(model.likelihood, model)
-                fit_gpytorch_model(mll)
 
-                # Reference point: slightly worse than worst observed per objective
-                # 参考点: 每个目标略差于观测到的最差值
-                ref_point = self.train_obj.max(dim=0).values * 1.1
-                # Ensure ref_point is at least as large as penalty values
-                ref_point = torch.max(ref_point, torch.tensor([0.0, 10.0, 5e-6, 5e-8]))
+        try:
+            X = self.train_x.double()
+            Y = torch.cat([self.train_merit, self.train_slack], dim=1).double()
+            models = [SingleTaskGP(X, Y[:, i:i + 1], outcome_transform=Standardize(m=1)) for i in range(Y.shape[1])]
+            model = ModelListGP(*models)
+            mll = SumMarginalLogLikelihood(model.likelihood, model)
+            fit_gpytorch_model(mll)
 
-                # Use qEHVI acquisition function
-                # 使用 qEHVI 获取函数
-                partitioning = NondominatedPartitioning(ref_point=ref_point, Y=self.train_obj)
-                acq_func = qExpectedHypervolumeImprovement(
-                    model=model,
-                    ref_point=ref_point.tolist(),
-                    partitioning=partitioning,
-                )
+            feasible = (self.train_slack <= 0).all(dim=1)
+            if bool(feasible.any()):
+                best_f = float(self.train_merit[feasible].max())
+            else:
+                # No feasible design yet: CEI reduces to (EI over the worst merit) x P(feasible)
+                best_f = float(self.train_merit.min())
+            acq_func = ConstrainedExpectedImprovement(
+                model=model,
+                best_f=best_f,
+                objective_index=0,
+                constraints={i + 1: (None, 0.0) for i in range(self.num_constraints)},
+                maximize=True,
+            )
+            bounds = torch.stack([torch.zeros(self.dim), torch.ones(self.dim)]).double()
+            candidate, acq_value = optimize_acqf(acq_func, bounds=bounds, q=1, num_restarts=10, raw_samples=512)
+            print(f"Acquisition value (CEI): {acq_value.item():.6e}, best feasible merit: {best_f:.6f}")
+            print(f"获取函数值 (CEI): {acq_value.item():.6e}")
+            return candidate.float().clamp(0.0, 1.0)
 
-                # Optimize acquisition function
-                # 优化获取函数
-                bounds = torch.stack([torch.zeros(self.dim), torch.ones(self.dim)])
-                candidate, acq_value = optimize_acqf(
-                    acq_func,
-                    bounds=bounds,
-                    q=1,
-                    num_restarts=20,
-                    raw_samples=1024,
-                )
+        except Exception as e:
+            print(f"BO suggestion failed: {e}, using random generation")
+            print(f"BO建议失败: {e}, 使用随机生成")
+            return torch.rand(n_suggestions, self.dim)
 
-                print(f"BO suggested point: {candidate.tolist()}")
-                print(f"Acquisition value (EHVI): {acq_value.item():.6e}")
-                print(f"BO建议点: {candidate.tolist()}")
-                print(f"获取函数值 (EHVI): {acq_value.item():.6e}")
-
-                return candidate
-
-            except Exception as e:
-                print(f"BO suggestion failed: {e}, using random generation")
-                print(f"BO建议失败: {e}, 使用随机生成")
-                return torch.rand(n_suggestions, self.dim)
-
-    def observe(self, x, objectives, constraints, result, success, iteration, opt_type="BO"):
+    def observe(self, x, objectives, constraints, result, success, iteration, opt_type="BO", params=None):
         """
         Record observation results and update model
         记录观察结果并更新模型
+
+        ``params`` defaults to the conversion of ``x``; pass it when the design
+        was evaluated from explicit parameters (the YAML baseline).
         """
-        # Record all evaluation results
-        # 记录所有评估结果
         self.all_x.append(x)
         self.all_objectives.append(objectives)
         self.all_constraints.append(constraints)
         self.all_results.append(result)
         self.all_success.append(success)
 
-        if success and result:
-            merit = result['merit']
-            self.all_merit.append(merit)
+        x_tensor = None if x is None else torch.as_tensor(x, dtype=torch.float32).reshape(-1)
+        if params is None:
+            params = self.parameter_space.convert_params(x_tensor)
+        self.tracker.offer(params, constraints, result, success,
+                           x=None if x_tensor is None else x_tensor.numpy())
 
-            # Update training data for BO
-            # 为BO更新训练数据
-            x_tensor = torch.tensor(x, dtype=torch.float).unsqueeze(0)
-            obj_tensor = torch.tensor(objectives, dtype=torch.float).unsqueeze(0)
-            con_tensor = torch.tensor(constraints, dtype=torch.float).unsqueeze(0)
+        if success and result and x_tensor is not None:
+            merit = float(result['merit'])
+            slacks = _signed_slacks(result, constraints)
+            if np.isfinite(merit) and np.all(np.isfinite(slacks)):
+                self.all_merit.append(merit)
+                self.train_x = torch.cat([self.train_x, x_tensor.unsqueeze(0)])
+                self.train_merit = torch.cat([self.train_merit, torch.tensor([[merit]], dtype=torch.float32)])
+                self.train_slack = torch.cat([self.train_slack, torch.tensor([slacks], dtype=torch.float32)])
 
-            self.train_x = torch.cat([self.train_x, x_tensor])
-            self.train_obj = torch.cat([self.train_obj, obj_tensor])
-            self.train_con = torch.cat([self.train_con, con_tensor])
-
-            # Update best result
-            # 更新最佳结果
-            if merit > self.best_merit:
-                self.best_merit = merit
-                self.best_params = self.parameter_space.convert_params(torch.tensor(x, dtype=torch.float32))
-                self.best_result = result
-
-        # Record history
-        # 记录历史
-        self.best_history.append(self.best_merit if self.best_merit != float('-inf') else float('-inf'))
+        self.best_history.append(self.tracker.merit)
 
 
 # Random search phase
 # 随机搜索阶段
-def random_search(parameter_space, eval_fn=evaluate_sram, num_iterations=20):
+def random_search(parameter_space, eval_fn=evaluate_sram, num_iterations=20, optimizer=None):
     """
     Random search phase
     随机搜索阶段
+
+    Pass ``optimizer`` to continue from one already seeded with the baseline.
     """
     print(f"===== Starting {num_iterations} rounds of random search (RS) =====")
     print(f"===== 开始 {num_iterations} 轮随机搜索 (RS) =====")
 
     # Initialize optimizer
     # 初始化优化器
-    optimizer = ConstrainedBayesianOptimizer(parameter_space)
+    if optimizer is None:
+        optimizer = ConstrainedBayesianOptimizer(parameter_space)
 
     for i in range(num_iterations):
         print(f"\n===== RS iteration {i + 1}/{num_iterations} =====")
         print(f"\n===== RS迭代 {i + 1}/{num_iterations} =====")
 
-        # Generate random point
+        # Generate random point (the baseline was evaluated by the caller)
         # 生成随机点
         x = torch.rand(optimizer.dim)
-        if i == 0:
-            default_x = get_default_normalized_vector(parameter_space)
-            if default_x:
-                for j in range(min(len(default_x), optimizer.dim)):
-                    x[j] = default_x[j]
 
         # Map parameters to actual values
         # 将参数映射到实际值
@@ -483,17 +456,8 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=400):  # 统一�
     objectives, constraints, initial_result, success = eval_fn(initial_params)
 
     if not success:
-        print("Warning: Initial point simulation failed, using default values as initial point")
-        print("警告：初始点仿真失败，使用默认值作为初始点")
-        # Use default values as fallback
-        # 使用默认值作为后备
-        initial_result = {
-            'hold_snm': {'success': True, 'snm': 0.30173446708423357},
-            'read_snm': {'success': True, 'snm': 0.12591724230394877},
-            'write_snm': {'success': True, 'snm': 0.3732610863628419},
-            'read': {'success': True, 'delay': 2.0883543988703797e-10, 'power': 4.024476625792127e-05},
-            'write': {'success': True, 'delay': 6.086260190977158e-11, 'power': 3.975272388991992e-05}
-        }
+        print("Warning: Initial point simulation failed; continuing without a baseline")
+        print("警告：初始点仿真失败，无基准继续")
     else:
         print(f"Initial point simulation successful!")
         print(f"初始点仿真成功！")
@@ -501,15 +465,19 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=400):  # 统一�
         print(f"Delay: Read={initial_result['read_delay']*1e12:.2f}ps, Write={initial_result['write_delay']*1e12:.2f}ps")
         print(f"Power: Read={initial_result['read_power']:.2e}W, Write={initial_result['write_power']:.2e}W")
 
-    # Split iterations: small RS + remaining BO
-    # 划分迭代：少量随机搜索 + 其余贝优化
-    # 增强：增加随机搜索占比并放宽上限
-    rs_iters = max(10, min(50, int(max_iter * 0.10)))
-    bo_iters = max(1, int(max_iter) - rs_iters)
+    # Split the exact budget: small RS + remaining BO (the baseline is extra)
+    # 划分迭代：少量随机搜索 + 其余贝叶斯优化
+    max_iter = int(max_iter)
+    rs_iters = min(max(1, max_iter // 2), max(10, min(50, int(max_iter * 0.10))))
+    bo_iters = max_iter - rs_iters
+
+    optimizer = ConstrainedBayesianOptimizer(parameter_space, min_train=min(30, rs_iters))
+    optimizer.observe(_default_x(parameter_space, optimizer.dim), objectives, constraints, initial_result, success,
+                      0, "INIT", params=initial_params)
 
     # Run random search phase
     # 运行随机搜索阶段
-    optimizer = random_search(parameter_space, eval_fn=eval_fn, num_iterations=rs_iters)
+    optimizer = random_search(parameter_space, eval_fn=eval_fn, num_iterations=rs_iters, optimizer=optimizer)
 
     # Run Bayesian optimization phase
     # 运行贝叶斯优化阶段
@@ -519,7 +487,8 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=400):  # 统一�
     # 输出最佳结果
     print("\n===== CBO Optimization Best Results =====")
     print("\n===== CBO优化最佳结果 =====")
-    if optimizer.best_merit != float('-inf'):
+    print(optimizer.tracker.summary())
+    if optimizer.tracker.params is not None:
         print(f"Best Merit: {optimizer.best_merit:.6e}")
         print("Best parameters:")
         print("最佳参数:")
@@ -534,15 +503,7 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=400):  # 统一�
 
         # Return result
         # 返回结果
-        ret = {
-            'params': optimizer.best_params,
-            'merit': optimizer.best_merit,
-            'result': optimizer.best_result,
-            'iteration': rs_iters + bo_iters
-        }
-        # 统一返回字段：增加 'fom' 与其他算法一致
-        ret['fom'] = ret.get('merit')
-        return ret
+        return optimizer.tracker.as_result(rs_iters + bo_iters)
     else:
         print("No valid solution found")
         print("未找到有效解")

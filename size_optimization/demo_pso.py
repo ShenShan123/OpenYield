@@ -28,8 +28,8 @@ from size_optimization.exp_utils import (
     seed_set, create_directories, evaluate_sram, ModifiedSRAMParameterSpace,
     CompositeSRAMParameterSpace,
     plot_merit_history,
-    plot_pareto_frontier, get_default_normalized_vector, estimate_scaled_total_area,
-    get_composite_initial_params,
+    plot_pareto_frontier, get_default_normalized_vector,
+    get_composite_initial_params, BestTracker, search_merit,
 )
 
 
@@ -63,48 +63,9 @@ class PSOOptimizer:
         # 初始化Merit跟踪
         self.all_merit = []
 
-        # Set initial feasible point Merit and results
-        # 设置初始可行点Merit和结果
-        if initial_result:
-            # Extract values from initial result
-            # 从初始结果中提取值
-            if isinstance(initial_result.get('hold_snm'), dict):
-                # New format: {'hold_snm': {'snm': value}}
-                initial_min_snm = min(
-                    initial_result['hold_snm']['snm'],
-                    initial_result['read_snm']['snm'],
-                    initial_result['write_snm']['snm']
-                )
-                initial_max_power = max(
-                    initial_result['read']['power'],
-                    initial_result['write']['power']
-                )
-                initial_max_delay = max(
-                    initial_result['read']['delay'],
-                    initial_result['write']['delay']
-                )
-            else:
-                # Direct format: {'hold_snm': value}
-                initial_min_snm = min(
-                    initial_result['hold_snm'],
-                    initial_result['read_snm'],
-                    initial_result['write_snm']
-                )
-                initial_max_power = max(
-                    abs(initial_result['read_power']),
-                    abs(initial_result['write_power'])
-                )
-                initial_max_delay = max(
-                    initial_result['read_delay'],
-                    initial_result['write_delay']
-                )
-
-            # Calculate area using initial parameters
-            # 使用初始参数计算面积
-            if initial_params:
-                initial_area = estimate_scaled_total_area(initial_params)
-                self.initial_merit = np.log10(initial_min_snm / (initial_max_power * np.sqrt(initial_area) * initial_max_delay))
-                print(f"Initial Merit: {self.initial_merit:.6e}")
+        # Feasible-first incumbent over every evaluation
+        # 所有评估中的可行解优先最优解
+        self.tracker = BestTracker()
 
         # Initialize history data
         # 初始化历史数据
@@ -135,16 +96,10 @@ class PSOOptimizer:
 
         # Calculate optimization objective: Merit = log10(min_snm / (max_power * (area**0.5)))
         # 计算优化目标：Merit = log10(min_snm / (max_power * (area**0.5)))
-        if success and result:
-            merit = result['merit']
-
-            # Return negative Merit, because PSO is a minimization problem
-            # 返回负Merit，因为PSO是最小化问题
-            return -merit
-        else:
-            # If evaluation fails, return a large penalty value
-            # 如果评估失败，返回大的惩罚值
-            return 1e9
+        self.tracker.offer(params, constraints, result, success, x=x)
+        # PSO minimizes the negated delay-penalized merit
+        # PSO最小化带延迟约束惩罚的负Merit
+        return -search_merit(success, result, constraints)
 
     def run_optimization(self, max_iter=100, population_size=30):
         """
@@ -182,12 +137,6 @@ class PSOOptimizer:
         p_best_fitness = np.ones(population_size) * 1e9
         g_best = particles[0].copy()
         g_best_fitness = 1e9
-
-        # Best merit tracking
-        # 最佳merit跟踪
-        best_merit = float('-inf')
-        best_params = None
-        best_result = None
 
         # Counter
         # 计数器
@@ -240,56 +189,31 @@ class PSOOptimizer:
             print(f"Evaluation time: {end_time - start_time:.2f} seconds")
             print(f"评估用时: {end_time - start_time:.2f} 秒")
 
-            # Calculate fitness
-            # 计算适应度
+            # Fitness is the negated delay-penalized merit (minimization)
+            # 适应度为带延迟约束惩罚的负Merit（最小化）
+            fitness = -search_merit(success, result, constraints)
+            if fitness < p_best_fitness[particle_idx]:
+                p_best[particle_idx] = particles[particle_idx].copy()
+                p_best_fitness[particle_idx] = fitness
+                if fitness < g_best_fitness:
+                    g_best = particles[particle_idx].copy()
+                    g_best_fitness = fitness
+                    print(f"Found new global best search merit: {-g_best_fitness:.6e}")
+                    print(f"发现新的全局最优: {-g_best_fitness:.6e}")
+
+            # Feasible-first incumbent and records
+            # 可行解优先的最优解与记录
+            self.tracker.offer(params, constraints, result, success, x=particles[particle_idx])
+            self.all_x.append(particles[particle_idx].copy())
+            self.all_objectives.append(objectives)
+            self.all_constraints.append(constraints)
+            self.all_results.append(result)
+            self.all_success.append(success)
             if success and result:
-                # Updated to use Merit
-                # 更新以使用Merit
-                merit = result['merit']
-                fitness = -merit  # Negative Merit as fitness (minimization problem)
-
-                # Update individual best
-                # 更新个体最优
-                if fitness < p_best_fitness[particle_idx]:
-                    p_best[particle_idx] = particles[particle_idx].copy()
-                    p_best_fitness[particle_idx] = fitness
-
-                    # Update global best
-                    # 更新全局最优
-                    if fitness < g_best_fitness:
-                        g_best = particles[particle_idx].copy()
-                        g_best_fitness = fitness
-                        print(f"Found new global best: {-g_best_fitness:.6e}")
-                        print(f"发现新的全局最优: {-g_best_fitness:.6e}")
-
-                # Update overall best tracking
-                # 更新整体最佳跟踪
-                if merit > best_merit:
-                    best_merit = merit
-                    best_params = params
-                    best_result = result
-
-                # Record results
-                # 记录结果
-                self.all_x.append(particles[particle_idx])
-                self.all_objectives.append(objectives)
-                self.all_constraints.append(constraints)
-                self.all_results.append(result)
-                self.all_success.append(success)
-                self.all_merit.append(merit)
-
-                print(f"Current Merit: {merit:.6e}")
-                print(f"当前Merit: {merit:.6e}")
-                print(f"Best Merit: {-g_best_fitness:.6e}")
-                print(f"最佳Merit: {-g_best_fitness:.6e}")
+                self.all_merit.append(result['merit'])
+                print(f"Current Merit: {result['merit']:.6e}, constraints: {constraints}")
+                print(f"Incumbent: {self.tracker.summary()}")
             else:
-                # Failed simulations also count towards iteration count, but don't update optimal solutions
-                # 失败的仿真也计入迭代次数，但不更新最优解
-                self.all_x.append(particles[particle_idx])
-                self.all_objectives.append(objectives)
-                self.all_constraints.append(constraints)
-                self.all_results.append(result)
-                self.all_success.append(success)
                 print("Evaluation failed")
                 print("评估失败")
 
@@ -300,22 +224,8 @@ class PSOOptimizer:
         print("\n===== PSO optimization completed =====")
         print("\n===== PSO优化完成 =====")
 
-        # Return best result
-        # 返回最佳结果
-        if best_merit != float('-inf'):
-            return {
-                'params': best_params,
-                'merit': best_merit,
-                'result': best_result,
-                'iteration': max_iter
-            }
-        else:
-            return {
-                'params': None,
-                'merit': None,
-                'result': None,
-                'iteration': -1
-            }
+        print(self.tracker.summary())
+        return self.tracker.as_result(max_iter)
 
 
 # Main function
@@ -355,35 +265,17 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None):  # 添加
     else:
         objectives, constraints, initial_result, success = evaluate_sram(initial_params)
 
-    if not success:
-        print("Warning: Initial point simulation failed, using default values as initial point")
-        print("警告：初始点仿真失败，使用默认值作为初始点")
-        # Use default values as fallback
-        # 使用默认值作为后备
-        initial_result = {
-            'hold_snm': 0.30173446708423357,
-            'read_snm': 0.12591724230394877,
-            'write_snm': 0.3732610863628419,
-            'read_delay': 2.0883543988703797e-10,
-            'read_power': 4.024476625792127e-05,
-            'write_delay': 6.086260190977158e-11,
-            'write_power': 3.975272388991992e-05
-        }
+    if success and initial_result:
+        print(f"Initial point simulation successful! Merit = {initial_result['merit']:.6e}, constraints: {constraints}")
+        print("初始点仿真成功！")
     else:
-        print(f"Initial point simulation successful!")
-        print(f"初始点仿真成功！")
-        print(f"SNM: Hold={initial_result['hold_snm']:.4f}, Read={initial_result['read_snm']:.4f}, Write={initial_result['write_snm']:.4f}")
-        print(f"Delay: Read={initial_result['read_delay']*1e12:.2f}ps, Write={initial_result['write_delay']*1e12:.2f}ps")
-        print(f"Power: Read={initial_result['read_power']:.2e}W, Write={initial_result['write_power']:.2e}W")
+        print("Warning: Initial point simulation failed")
+        print("警告：初始点仿真失败")
 
     # Create PSO optimizer, pass initial parameters and results
     # 创建PSO优化器，传递初始参数和结果
-    optimizer = PSOOptimizer(
-        parameter_space,
-        initial_result=initial_result,  # Use direct format
-        initial_params=initial_params,
-        evaluate_backend=external_eval_fn
-    )
+    optimizer = PSOOptimizer(parameter_space, evaluate_backend=external_eval_fn)
+    optimizer.tracker.offer(initial_params, constraints, initial_result, success)
 
     # Run PSO optimization
     # 运行PSO优化

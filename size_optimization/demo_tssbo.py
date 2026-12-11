@@ -42,7 +42,8 @@ from size_optimization.exp_utils import (
     CompositeSRAMParameterSpace,
     get_default_normalized_vector,
     get_composite_initial_params,
-    estimate_scaled_total_area,
+    BestTracker,
+    search_merit,
 )
 
 warnings.filterwarnings("ignore")
@@ -134,12 +135,14 @@ class TSSBOOptimizer:
 
         # History (framework [0,1] space)
         self.eval_x = torch.empty(0, self.dim)
-        self.eval_y = torch.empty(0)            # scalar merit (to maximise → we minimise negated)
+        self.eval_y = torch.empty(0)            # negated delay-penalized merit (minimised)
 
-        # Best tracking
-        self.best_merit = float("-inf")
-        self.best_params = None
-        self.best_result = None
+        # Feasible-first incumbent
+        self.tracker = BestTracker()
+
+    @property
+    def best_merit(self):
+        return self.tracker.merit
 
     # ---- coordinate transforms ----
     @staticmethod
@@ -156,25 +159,18 @@ class TSSBOOptimizer:
     def _eval_batch(self, x_01_batch, eval_fn):
         """Evaluate a batch of [0,1] normalised vectors.
 
-        Returns list of (objectives, constraints, result, success, merit, x_01).
+        Returns list of (objectives, constraints, result, success, score, x_01),
+        where ``score`` is the delay-penalized search merit.
         """
         results = []
         for idx in range(x_01_batch.shape[0]):
             x_01 = x_01_batch[idx]
             params = self.parameter_space.convert_params(x_01)
             objectives, constraints, result, success = eval_fn(params)
-            if success and result:
-                # Keep NumPy scalars from promoting the Torch GP targets to float64.
-                merit = float(result.get("merit", float("-inf")))
-            else:
-                merit = float("-inf")
-            results.append((objectives, constraints, result, success, merit, x_01))
-
-            # Update best
-            if merit > self.best_merit:
-                self.best_merit = merit
-                self.best_params = params
-                self.best_result = result
+            # Keep NumPy scalars from promoting the Torch GP targets to float64.
+            score = float(search_merit(success, result, constraints))
+            results.append((objectives, constraints, result, success, score, x_01))
+            self.tracker.offer(params, constraints, result, success, x=x_01.detach().cpu().numpy())
         return results
 
     def run(self, eval_fn, max_iter, initial_params=None):
@@ -190,10 +186,10 @@ class TSSBOOptimizer:
             else:
                 x_01 = torch.rand(self.dim)
             batch_results = self._eval_batch(x_01.unsqueeze(0), eval_fn)
-            _, _, _, success, merit, _ = batch_results[0]
+            _, _, _, success, score, _ = batch_results[0]
             if success:
                 x_tss = self._to_tss(x_01)
-                y_scalar = -merit  # tSS-BO minimises
+                y_scalar = -score  # tSS-BO minimises
                 self.subspace.set_new_mean(x_tss, y_scalar)
                 self.subspace.mean_f = torch.tensor(y_scalar)
                 self.eval_x = torch.cat([self.eval_x, x_01.unsqueeze(0)])
@@ -246,15 +242,16 @@ class TSSBOOptimizer:
 
             # Collect y values for subspace update
             y_vals = []
-            for objectives, constraints, result, success, merit, x_01 in batch_results:
-                y_scalar = -merit if merit != float("-inf") else 1e6
+            for objectives, constraints, result, success, score, x_01 in batch_results:
+                y_scalar = -score
                 y_vals.append(y_scalar)
                 self.eval_x = torch.cat([self.eval_x, x_01.unsqueeze(0)])
                 self.eval_y = torch.cat([self.eval_y, torch.tensor([y_scalar])])
                 iteration += 1
 
                 if success and result:
-                    print(f"  iter {iteration}: merit={merit:.4f}, min_snm={result.get('min_snm', 0):.4f}")
+                    print(f"  iter {iteration}: merit={result.get('merit', float('nan')):.4f}, "
+                          f"search={score:.4f}, min_snm={result.get('min_snm', 0):.4f}")
                 else:
                     print(f"  iter {iteration}: FAILED")
 
@@ -309,13 +306,8 @@ class TSSBOOptimizer:
             t1 = time.time()
             print(f"  generation time: {t1 - t0:.1f}s, best merit so far: {self.best_merit:.4f}")
 
-        return {
-            "params": self.best_params,
-            "merit": self.best_merit,
-            "fom": self.best_merit,
-            "result": self.best_result,
-            "iteration": iteration,
-        }
+        print(f"  tSS-BO: {self.tracker.summary()}")
+        return self.tracker.as_result(iteration)
 
 
 # ---------------------------------------------------------------------------
@@ -364,6 +356,8 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=400, **kwargs):
         n_resample=10,
         n_training=min(dim * 2, 500),
     )
+
+    optimizer.tracker.offer(initial_params, constraints, initial_result, success)
 
     # Run
     ret = optimizer.run(eval_fn, max_iter=max_iter, initial_params=initial_params)

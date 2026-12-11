@@ -8,6 +8,7 @@ This file contains common utilities for SRAM circuit optimization algorithms.
 该文件包含SRAM电路优化算法的通用工具函数。
 """
 
+import math
 import numpy as np
 import os
 try:
@@ -34,7 +35,6 @@ from PySpice.Unit import u_V, u_ns, u_Ohm, u_pF, u_A, u_mA
 from sram_compiler.equivalent_modeling import resolve_equivalent
 from sram_compiler.testbenches.sram_6t_core_MC_testbench import Sram6TCoreMcTestbench
 from sram_compiler.sizing import resolve_driver_sizes, resolve_timing
-from sram_compiler.sizing.driver_sizing import _digest, _peripheral_inputs
 from sram_compiler.sizing.table import physical_context
 from utils import estimate_bitcell_area, estimate_total_area, estimate_array_area, estimate_scaled_array_area
 from utils.plotting import plot_merit_history, plot_pareto_frontier
@@ -45,6 +45,101 @@ from utils.plotting import plot_merit_history, plot_pareto_frontier
 # (capped at timing_config.low_read). Callers can pass delay_limits=(r, w)
 # to override and skip the cached one-time baseline read simulation.
 _DEFAULT_READ_DELAY_MARGIN = 1.20
+
+# Search fitness subtracts this many merit (log10 FoM) units per unit of summed
+# relative delay violation, so a design 5% over a limit loses 0.5 decades.
+CONSTRAINT_PENALTY = 10.0
+# Search fitness of a failed evaluation; far below any penalized merit.
+FAILED_SEARCH_MERIT = -100.0
+
+
+def constraint_violation(constraints):
+    """Summed positive relative violation; a missing or non-finite entry counts as infeasible."""
+    if constraints is None:
+        return math.inf
+    total = 0.0
+    for value in constraints:
+        value = float(value)
+        if not math.isfinite(value):
+            return math.inf
+        total += max(0.0, value)
+    return total
+
+
+def is_feasible(success, result, constraints):
+    """A successful evaluation whose delay constraints are all satisfied."""
+    return bool(success) and bool(result) and constraint_violation(constraints) == 0.0
+
+
+def search_merit(success, result, constraints, merit_key='merit'):
+    """Penalized merit that optimizers maximize; ``result[merit_key]`` stays the raw FoM."""
+    if not success or not result or result.get(merit_key) is None:
+        return FAILED_SEARCH_MERIT
+    merit = float(result[merit_key])
+    violation = constraint_violation(constraints)
+    if not math.isfinite(merit) or not math.isfinite(violation):
+        return FAILED_SEARCH_MERIT
+    return merit - CONSTRAINT_PENALTY * violation
+
+
+class BestTracker:
+    """Feasible-first incumbent shared by the circuit-backed optimizers.
+
+    A feasible design beats any infeasible one; feasible designs rank by raw
+    merit, infeasible ones by smaller violation and then merit.  Failed
+    evaluations are never selected.
+    """
+
+    def __init__(self, merit_key='merit'):
+        self.merit_key = merit_key
+        self.params = None
+        self.result = None
+        self.x = None
+        self.merit = float('-inf')
+        self.violation = math.inf
+        self.feasible = False
+        self.evaluations = 0
+        self.feasible_evaluations = 0
+
+    def _rank(self, merit, violation):
+        return (violation == 0.0, -violation, merit)
+
+    def offer(self, params, constraints, result, success, x=None):
+        """Record one evaluation; return True when it becomes the incumbent."""
+        self.evaluations += 1
+        if not success or not result or result.get(self.merit_key) is None:
+            return False
+        merit = float(result[self.merit_key])
+        violation = constraint_violation(constraints)
+        if not math.isfinite(merit) or not math.isfinite(violation):
+            return False
+        if violation == 0.0:
+            self.feasible_evaluations += 1
+        if self.params is not None and self._rank(merit, violation) <= self._rank(self.merit, self.violation):
+            return False
+        self.params = dict(params) if isinstance(params, dict) else params
+        self.result = result
+        self.x = None if x is None else np.array(x, dtype=float).copy()
+        self.merit = merit
+        self.violation = violation
+        self.feasible = violation == 0.0
+        return True
+
+    def as_result(self, iteration):
+        """Return value shared by the single-objective demos."""
+        if self.params is None:
+            return {'params': None, 'merit': None, 'fom': None, 'result': None,
+                    'iteration': -1, 'feasible': False}
+        return {'params': self.params, 'merit': self.merit, 'fom': self.merit, 'result': self.result,
+                'iteration': iteration, 'feasible': self.feasible,
+                'constraint_violation': self.violation}
+
+    def summary(self):
+        status = 'feasible' if self.feasible else f'INFEASIBLE (violation {self.violation:.3g})'
+        if self.params is None:
+            return f'no successful evaluation in {self.evaluations}'
+        return (f'best merit {self.merit:.6f}, {status}; '
+                f'{self.feasible_evaluations}/{self.evaluations} evaluations feasible')
 
 
 def seed_set(seed):
@@ -1132,6 +1227,44 @@ def _baseline_read_delay(
     return read_delay
 
 
+def default_delay_limits(rows, cols, *, choose_mux=False, w_rc=False, corner=None,
+                         temperature=None, real_cell_mode=None, read_budget=0.0):
+    """Return ``(read_limit, write_limit, baseline_read)`` in seconds for one array context.
+
+    The read limit is ``_DEFAULT_READ_DELAY_MARGIN`` times the nominal read
+    delay of the untouched YAML design in the same array, mux, RC, corner,
+    temperature, and equivalent mode (one cached simulation per context),
+    capped at ``read_budget`` when positive.  The write limit is
+    ``metrics.delay.upper[1]`` from global.yaml.  A failed baseline raises
+    ``ValueError`` so an optimizer stops before spending its budget.
+    """
+    cfg = _load_sram_config_from_yaml()
+    gcfg = cfg.global_config
+    corner = gcfg.corner if corner is None else corner
+    temperature = float(gcfg.temperature if temperature is None else temperature)
+    if real_cell_mode is None:
+        real_cell_mode = resolve_equivalent(getattr(gcfg, 'equivalent', None)).mode
+    _, write_limit = map(float, gcfg.metrics.delay.upper)
+    baseline_read = _baseline_read_delay(
+        int(rows), int(cols), bool(choose_mux), bool(w_rc), corner, float(gcfg.vdd),
+        temperature, int(real_cell_mode), _configuration_stamp(),
+    )
+    read_limit = baseline_read * _DEFAULT_READ_DELAY_MARGIN
+    if read_budget and float(read_budget) > 0:
+        read_limit = min(read_limit, float(read_budget))
+    return read_limit, write_limit, baseline_read
+
+
+def delay_slacks(read_delay, write_delay, read_limit, write_limit):
+    """Signed relative slacks ``[read, write]``; zero or negative when a delay meets its limit."""
+    return [read_delay / read_limit - 1.0, write_delay / write_limit - 1.0]
+
+
+def delay_constraints(read_delay, write_delay, read_limit, write_limit):
+    """Relative violations ``[read, write]``; zero when a delay meets its limit."""
+    return [max(0.0, slack) for slack in delay_slacks(read_delay, write_delay, read_limit, write_limit)]
+
+
 def _configuration_stamp():
     root = Path(__file__).resolve().parents[1]
     digest = hashlib.sha256()
@@ -1168,14 +1301,14 @@ def evaluate_sram(params, timeout=120, driver_sizes=None, timing_config=None, de
     ctx = _optimization_context(sram_config.global_config, w_rc)
     cell_type = 'SRAM_6T_CELL'
     auto_sizes = driver_sizes is None
-    stamp = _configuration_stamp() if (auto_sizes or delay_limits is None) else None
+    stamp = _configuration_stamp() if auto_sizes else None
     if auto_sizes:
         driver_sizes = _baseline_sizes(num_rows, num_cols, choose_mux, w_rc, stamp)
         # Validate the untouched baseline before a peripheral change can replace it.
         driver_sizes.validate_for(sram_config, cell_type, choose_mux, ctx)
 
     apply_params_to_sram_config(sram_config, params)
-    if auto_sizes and _digest(_peripheral_inputs(sram_config)) != driver_sizes.peripheral_key:
+    if auto_sizes and not driver_sizes.matches_periphery(sram_config):
         driver_sizes = resolve_driver_sizes(sram_config, mux=choose_mux, physical_context=ctx)
     elif auto_sizes and timing_config is None:
         timing_config = _baseline_timing(driver_sizes, w_rc, stamp)
@@ -1187,19 +1320,15 @@ def evaluate_sram(params, timeout=120, driver_sizes=None, timing_config=None, de
         timing_config.validate_for(sram_config, driver_sizes)
 
     corner = params.get('corner', sram_config.global_config.corner)
-    vdd = float(sram_config.global_config.vdd)
     temperature = float(sram_config.global_config.temperature)
     real_cell_mode = resolve_equivalent(getattr(sram_config.global_config, 'equivalent', None)).mode
     baseline_read = None
     if delay_limits is None:
-        _, write_limit = map(float, sram_config.global_config.metrics.delay.upper)
-        baseline_read = _baseline_read_delay(
-            num_rows, num_cols, choose_mux, w_rc, corner, vdd, temperature, real_cell_mode, stamp
+        read_limit, write_limit, baseline_read = default_delay_limits(
+            num_rows, num_cols, choose_mux=choose_mux, w_rc=w_rc, corner=corner,
+            temperature=temperature, real_cell_mode=real_cell_mode,
+            read_budget=getattr(timing_config, 'low_read', 0),
         )
-        read_limit = baseline_read * _DEFAULT_READ_DELAY_MARGIN
-        budget = getattr(timing_config, 'low_read', 0)
-        if budget > 0:
-            read_limit = min(read_limit, float(budget))
     else:
         read_limit, write_limit = map(float, delay_limits)
         if not all(np.isfinite(limit) and limit > 0 for limit in (read_limit, write_limit)):
@@ -1332,14 +1461,16 @@ def evaluate_sram(params, timeout=120, driver_sizes=None, timing_config=None, de
             # 4目标，全部最小化: [-SNM, power, area, delay]
             objectives = [-min_snm, max_power, area, max_delay]
 
-            constraints = [max(0.0, read_delay / read_limit - 1.0),
-                           max(0.0, write_delay / write_limit - 1.0)]
+            constraints = delay_constraints(read_delay, write_delay, read_limit, write_limit)
 
             # Construct detailed results
             # 构建详细结果
             result = {"hold_snm": hold_snm_val, "read_snm": read_snm_val, "write_snm": write_snm_val, "min_snm": min_snm, "read_power": read_power, "write_power": write_power, "max_power": max_power, "read_delay": read_delay, "write_delay": write_delay, "max_delay": max_delay, "area": area, "merit": merit, "read_delay_feasible": read_delay_feasible, "write_delay_feasible": write_delay_feasible}
             result['read_delay_limit'] = read_limit
             result['write_delay_limit'] = write_limit
+            result['delay_slack'] = delay_slacks(read_delay, write_delay, read_limit, write_limit)
+            result['constraint_violation'] = constraint_violation(constraints)
+            result['feasible'] = result['constraint_violation'] == 0.0
             if baseline_read is not None:
                 result['baseline_read_delay'] = baseline_read
             result['driver_sizes'] = driver_sizes.to_dict()
@@ -1373,15 +1504,15 @@ def evaluate_sram(params, timeout=120, driver_sizes=None, timing_config=None, de
 
 class BaseOptimizer:
     """
-    Base optimizer class
-    基础优化器类
+    Base optimizer class with a feasible-first incumbent.
+    基础优化器类（可行解优先的最优解跟踪）
+
+    ``initial_result`` and ``initial_params`` are accepted for compatibility;
+    pass the evaluated initial design to ``seed_initial`` so it competes with
+    the searched designs under the same rules.
     """
 
     def __init__(self, parameter_space, algorithm_name, num_objectives=4, num_constraints=2, initial_result=None, initial_params=None):
-        """
-        Initialize base optimizer
-        初始化基础优化器
-        """
         self.parameter_space = parameter_space
         self.algorithm_name = algorithm_name
         self.bounds = parameter_space.bounds
@@ -1397,32 +1528,29 @@ class BaseOptimizer:
         self.all_results = []
         self.all_success = []
         self.pareto_front = []
-
-        # Initialize Merit tracking
-        # 初始化Merit跟踪
         self.all_merit = []
-        self.best_merit = float("-inf")
-        self.best_params = None
-        self.best_result = None
-
-        # Set initial feasible point Merit and results
-        # 设置初始可行点Merit和结果
-        if initial_result:
-            initial_min_snm = min(initial_result["hold_snm"]["snm"], initial_result["read_snm"]["snm"], initial_result["write_snm"]["snm"])
-            initial_max_power = max(initial_result["read"]["power"], initial_result["write"]["power"])
-            initial_max_delay = max(initial_result["read"]["delay"], initial_result["write"]["delay"])
-
-            if initial_params:
-                initial_area = estimate_scaled_total_area(initial_params)
-
-                self.initial_merit = np.log10(initial_min_snm / (initial_max_power * np.sqrt(initial_area) * initial_max_delay))
-                self.best_merit = self.initial_merit
-                print(f"Initial Merit: {self.initial_merit:.6e}")
+        self.tracker = BestTracker()
 
         # Initialize history data
         # 初始化历史数据
         self.iteration_history = []
         self.best_history = []
+
+    @property
+    def best_merit(self):
+        return self.tracker.merit
+
+    @property
+    def best_params(self):
+        return self.tracker.params
+
+    @property
+    def best_result(self):
+        return self.tracker.result
+
+    def seed_initial(self, params, constraints, result, success):
+        """Let the already-evaluated initial design compete for the incumbent."""
+        self.tracker.offer(params, constraints, result, success)
 
     def observe(self, x, objectives, constraints, result, success, iteration, source):
         """
@@ -1435,21 +1563,10 @@ class BaseOptimizer:
         self.all_results.append(result)
         self.all_success.append(success)
 
+        params = self.parameter_space.convert_params(torch.tensor(x, dtype=torch.float32))
+        self.tracker.offer(params, constraints, result, success, x=x)
         if success and result:
             merit = result["merit"]
             self.all_merit.append(merit)
-
-            # Update best result
-            # 更新最佳结果
-            if merit > self.best_merit:
-                self.best_merit = merit
-                self.best_params = self.parameter_space.convert_params(torch.tensor(x, dtype=torch.float32))
-                self.best_result = result
-
-            # Record iteration data
-            # 记录迭代数据
             self.iteration_history.append({"iteration": iteration, "merit": merit, "objectives": objectives, "constraints": constraints, "success": success, "source": source})
-
-            # Record best Merit history
-            # 记录最佳Merit历史
             self.best_history.append(self.best_merit)

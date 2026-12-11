@@ -31,7 +31,8 @@ from size_optimization.exp_utils import (
     CompositeSRAMParameterSpace,
     get_default_normalized_vector,
     get_composite_initial_params,
-    estimate_scaled_total_area,
+    BestTracker,
+    search_merit,
 )
 
 warnings.filterwarnings("ignore")
@@ -97,7 +98,10 @@ class TabPFNDirectFoMOptimizer:
     # ---- public API -------------------------------------------------------
 
     def add_observation(self, x_np, merit_value):
-        """Record one observation: x in [0,1]^d, merit (higher = better)."""
+        """Record one observation: x in [0,1]^d, search merit (higher = better).
+
+        Failed evaluations pass ``-inf`` and are excluded from the surrogate.
+        """
         self.X_obs.append(np.asarray(x_np, dtype=np.float64))
         self.y_neg_merit.append(-merit_value)  # model learns -merit
         if merit_value > self.best_merit:
@@ -236,10 +240,9 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=400, **kwargs):
     # Construct CPN optimizer
     optimizer = TabPFNDirectFoMOptimizer(dim=dim, device="cpu", n_candidates=500)
 
-    # Tracking
-    best_merit = float("-inf")
-    best_params = None
-    best_result = None
+    # Feasible-first incumbent, seeded with the baseline evaluation
+    tracker = BestTracker()
+    tracker.offer(initial_params, constraints, initial_result, success)
     best_iter = 0
 
     for it in range(1, max_iter + 1):
@@ -255,43 +258,35 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=400, **kwargs):
         objectives, constraints, result, ok = eval_fn(params)
         merit = result.get("merit", float("-inf")) if ok and result else float("-inf")
 
-        # Record observation
-        optimizer.add_observation(x_clipped, merit)
+        # The surrogate learns the delay-penalized merit
+        score = search_merit(ok, result, constraints) if ok and result else float("-inf")
+        optimizer.add_observation(x_clipped, score)
 
-        # Track best
-        if merit > best_merit:
-            best_merit = merit
-            best_params = params
-            best_result = result
+        if tracker.offer(params, constraints, result, ok, x=x_clipped):
             best_iter = it
 
         elapsed = time.time() - t0
         if it % 10 == 0 or it <= 5 or it == max_iter:
             print(
                 f"  CPN iter {it}/{max_iter}: merit={merit:.4f}, "
-                f"best={best_merit:.4f} (iter {best_iter}), "
+                f"best={tracker.merit:.4f} (iter {best_iter}), "
                 f"time={elapsed:.1f}s"
             )
 
     # Output
     print("\n===== CPN (TabPFN) Optimization Best Results =====")
-    if best_merit != float("-inf"):
-        print(f"Best Merit: {best_merit:.6e}  (found at iteration {best_iter})")
-        if best_result:
-            r = best_result
+    print(tracker.summary())
+    if tracker.params is not None:
+        print(f"Best Merit: {tracker.merit:.6e}  (found at iteration {best_iter})")
+        if tracker.result:
+            r = tracker.result
             print(f"Min SNM: {r.get('min_snm', 'N/A')}")
             print(f"Max power: {r.get('max_power', 'N/A'):.6e}")
             print(f"Area: {r.get('area', 0) * 1e12:.2f} µm²")
     else:
         print("No valid solution found")
 
-    return {
-        "params": best_params,
-        "merit": best_merit,
-        "fom": best_merit,
-        "result": best_result,
-        "iteration": best_iter,
-    }
+    return tracker.as_result(best_iter)
 
 
 if __name__ == "__main__":

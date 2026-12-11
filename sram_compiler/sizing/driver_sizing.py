@@ -93,6 +93,10 @@ class DriverSizes:
         """JSON-ready experiment metadata, including the result's evidence source."""
         return asdict(self)
 
+    def matches_periphery(self, sram_config):
+        """Return whether the configuration keeps the periphery these sizes were resolved for."""
+        return _digest(_peripheral_inputs(sram_config)) == self.peripheral_key
+
     def validate_for(self, sram_config, cell_type, mux, context=None):
         """Allow cell candidates, but reject changed geometry or periphery."""
         if self.control_architecture != CONTROL_ARCHITECTURE:
@@ -102,7 +106,7 @@ class DriverSizes:
             self.rows, self.cols, self.cell_type, self.mux
         ):
             raise ValueError("Frozen driver sizes belong to a different array architecture")
-        if _digest(_peripheral_inputs(sram_config)) != self.peripheral_key:
+        if not self.matches_periphery(sram_config):
             raise ValueError("Frozen driver sizes require the baseline peripheral configuration")
         if _digest(_pdk_inputs(cfg)) != self.pdk_key:
             raise ValueError("Frozen driver sizes require the baseline PDK model contents")

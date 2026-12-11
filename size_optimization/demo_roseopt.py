@@ -36,8 +36,8 @@ from size_optimization.exp_utils import (
     seed_set, create_directories, evaluate_sram, ModifiedSRAMParameterSpace,
     CompositeSRAMParameterSpace,
     plot_merit_history,
-    plot_pareto_frontier, get_default_normalized_vector, estimate_scaled_total_area,
-    get_composite_initial_params,
+    plot_pareto_frontier, get_default_normalized_vector,
+    get_composite_initial_params, BestTracker, search_merit,
 )
 from size_optimization.borl_model.ppo import PPO
 
@@ -207,12 +207,9 @@ class SRAM_BORL:
         self.constraint_data = []
         self.results_data = []
 
-        # Best result tracking
-        # 最佳结果跟踪
-        self.best_merit = float('-inf')
-        self.best_params = None
-        self.best_result = None
-        self.best_merit_result = None
+        # Feasible-first incumbent shared with the other optimizers
+        # 可行优先的最佳结果跟踪
+        self.tracker = BestTracker()
 
         # Timing tracking
         # 时间跟踪
@@ -221,41 +218,9 @@ class SRAM_BORL:
 
         # Set initial feasible point: handle both formats
         # 设置初始可行点
-        if initial_result and initial_params:
-            if isinstance(initial_result.get('hold_snm'), dict):
-                # New format: {'hold_snm': {'snm': value}}
-                initial_min_snm = min(
-                    initial_result['hold_snm']['snm'],
-                    initial_result['read_snm']['snm'],
-                    initial_result['write_snm']['snm']
-                )
-                initial_max_power = max(
-                    initial_result['read']['power'],
-                    initial_result['write']['power']
-                )
-                initial_max_delay = max(
-                    initial_result['read']['delay'],
-                    initial_result['write']['delay']
-                )
-            else:
-                # Direct format: {'hold_snm': value}
-                initial_min_snm = min(
-                    initial_result['hold_snm'],
-                    initial_result['read_snm'],
-                    initial_result['write_snm']
-                )
-                initial_max_power = max(
-                    abs(initial_result['read_power']),
-                    abs(initial_result['write_power'])
-                )
-                initial_max_delay = max(
-                    initial_result['read_delay'],
-                    initial_result['write_delay']
-                )
-
-            initial_area = estimate_scaled_total_area(initial_params)
-
-            self.initial_merit = np.log10(initial_min_snm / (initial_max_power * np.sqrt(initial_area) * initial_max_delay))
+        # The caller seeds ``self.tracker`` with the evaluated initial point.
+        self.initial_merit = initial_result.get('merit') if initial_result else None
+        if self.initial_merit is not None:
             print(f"Initial Merit: {self.initial_merit:.6e}")
 
         # Normalizer for parameters
@@ -264,6 +229,18 @@ class SRAM_BORL:
         low_bounds = bounds[0].numpy()
         high_bounds = bounds[1].numpy()
         self.normalizer = Normalizer(low_bounds, high_bounds)
+
+    @property
+    def best_merit(self):
+        return self.tracker.merit
+
+    @property
+    def best_params(self):
+        return self.tracker.params
+
+    @property
+    def best_merit_result(self):
+        return self.tracker.result
 
     def _init_gp_model(self, n_initial_samples=40):
         """
@@ -305,24 +282,19 @@ class SRAM_BORL:
 
             if success and result:
                 merit = result['merit']
-                Y_train.append(merit)
+                score = search_merit(success, result, constraints)
+                Y_train.append(score)
 
-                # Store data
+                # Store data (GP targets are the delay-penalized merit)
                 # 存储数据
                 self.X_data.append(x_normalized)
-                self.Y_data.append(merit)
+                self.Y_data.append(score)
                 self.constraint_data.append(constraints)
                 self.results_data.append(result)
 
-                print(f"Merit: {merit:.6e}")
+                print(f"Merit: {merit:.6e} (search {score:.6e})")
 
-                # Update best result
-                # 更新最佳结果
-                if merit > self.best_merit:
-                    self.best_merit = merit
-                    self.best_params = params
-                    self.best_result = result
-                    self.best_merit_result = result
+                if self.tracker.offer(params, constraints, result, success, x=x_normalized):
                     print(f"New best Merit: {merit:.6e}")
                     print(f"新的最佳Merit: {merit:.6e}")
             else:
@@ -374,9 +346,11 @@ class SRAM_BORL:
 
         # Initialize GP model
         # 初始化GP模型
+        # The random initial design counts toward the evaluation budget.
+        n_initial = min(int(num_iterations), 40, max(2, int(num_iterations) // 4))
         print(f"Initializing GP model with random sampling...")
         print(f"使用随机采样初始化GP模型...")
-        X_train, Y_train, Y_mean, Y_std, gp = self._init_gp_model()
+        X_train, Y_train, Y_mean, Y_std, gp = self._init_gp_model(n_initial_samples=n_initial)
 
         # Total iteration counter (including initialization and all iterations)
         # 总迭代计数器（包括初始化和所有迭代）
@@ -389,16 +363,10 @@ class SRAM_BORL:
         repeat_count = 0
         max_repeat_allowed = 2
 
-        # Set task ID (1 indicates power optimization)
-        # 设置任务ID（1表示功耗优化）
-        task_id = 1
-        constraints = {
-            "max_delay": 5e-10  # 500ps
-        }
-
         # Main loop
         # 主循环
-        for iteration in tqdm(range(num_iterations), desc="RoSE-Opt optimization", unit="iteration"):
+        num_bo_iterations = int(num_iterations) - n_initial
+        for iteration in tqdm(range(num_bo_iterations), desc="RoSE-Opt optimization", unit="iteration"):
             try:
                 # Start timing
                 # 开始计时
@@ -498,14 +466,15 @@ class SRAM_BORL:
 
                 if success and result:
                     merit = result['merit']
+                    score = search_merit(success, result, constraint_values)
 
-                    # Store data
+                    # Store data (GP targets and PPO rewards use the delay-penalized merit)
                     # 存储数据
                     self.X_data.append(x_next)
-                    self.Y_data.append(merit)
+                    self.Y_data.append(score)
                     self.constraint_data.append(constraint_values)
                     self.results_data.append(result)
-                    self.ppo.policy_old.memory.rewards.append(float(merit))
+                    self.ppo.policy_old.memory.rewards.append(float(score))
                     self.ppo.policy_old.memory.is_terminals.append(True)
                     if len(self.ppo.policy_old.memory.rewards) >= 8:
                         self.ppo.update(self.ppo.policy_old.memory)
@@ -517,11 +486,7 @@ class SRAM_BORL:
 
                     # Update best result
                     # 更新最佳结果
-                    if merit > self.best_merit:
-                        self.best_merit = merit
-                        self.best_params = params
-                        self.best_result = result
-                        self.best_merit_result = result
+                    if self.tracker.offer(params, constraint_values, result, success, x=x_next):
                         print(f"*** New best Merit: {merit:.6e} ***")
                         print(f"*** 新的最佳Merit: {merit:.6e} ***")
 
@@ -536,6 +501,7 @@ class SRAM_BORL:
                         gp.fit(X_train_new, Y_train_normalized)
 
                 else:
+                    self.tracker.offer(params, constraint_values, result, success)
                     print("Simulation failed!")
                     print("仿真失败！")
                     self.ppo.policy_old.memory.rewards.append(-10.0)
@@ -548,7 +514,7 @@ class SRAM_BORL:
                 # Print periodic updates
                 # 打印周期性更新
                 if (iteration + 1) % debug_interval == 0:
-                    print(f"\n--- Progress Update: {iteration + 1}/{num_iterations} iterations completed ---")
+                    print(f"\n--- Progress Update: {total_iterations}/{num_iterations} evaluations completed ---")
                     print(f"Current best Merit: {self.best_merit:.6e}")
                     print(f"--- 进度更新: {iteration + 1}/{num_iterations} 次迭代完成 ---")
                     print(f"当前最佳Merit: {self.best_merit:.6e}")
@@ -567,12 +533,8 @@ class SRAM_BORL:
 
         # Return results in format compatible with other algorithms
         # 返回与其他算法兼容格式的结果
-        return {
-            'params': self.best_params,
-            'merit': self.best_merit,
-            'result': self.best_result,
-            'iteration': total_iterations
-        }
+        print(self.tracker.summary())
+        return self.tracker.as_result(total_iterations)
 
     def print_final_results(self):
         """
@@ -582,7 +544,7 @@ class SRAM_BORL:
         print("\n===== RoSE-Opt Optimization Final Results =====")
         print("\n===== RoSE-Opt优化最终结果 =====")
 
-        if self.best_merit != float('-inf'):
+        if self.tracker.params is not None:
             print(f"Best Merit: {self.best_merit:.6e}")
             print(f"最佳Merit: {self.best_merit:.6e}")
 
@@ -655,19 +617,8 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=400):  # 统一�
         objectives, constraints, initial_result, success = eval_fn(initial_params)
 
     if not success:
-        print("Warning: Initial point simulation failed, using default values as initial point")
-        print("警告：初始点仿真失败，使用默认值作为初始点")
-        # Use default values as fallback
-        # 使用默认值作为后备
-        initial_result = {
-            'hold_snm': 0.30173446708423357,
-            'read_snm': 0.12591724230394877,
-            'write_snm': 0.3732610863628419,
-            'read_delay': 2.0883543988703797e-10,
-            'read_power': 4.024476625792127e-05,
-            'write_delay': 6.086260190977158e-11,
-            'write_power': 3.975272388991992e-05
-        }
+        print("Warning: Initial point simulation failed; continuing without a baseline")
+        print("警告：初始点仿真失败，无基准继续")
     else:
         print(f"Initial point simulation successful!")
         print(f"初始点仿真成功！")
@@ -694,9 +645,10 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=400):  # 统一�
         gamma=0.995,
         K_epochs=20,
         eps_clip=0.2,
-        initial_result=initial_result,
+        initial_result=initial_result if success else None,
         initial_params=initial_params
     )
+    optimizer.tracker.offer(initial_params, constraints, initial_result, success)
 
     # Run RoSE-Opt training
     # 运行RoSE-Opt训练

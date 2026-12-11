@@ -17,7 +17,7 @@ sys.path.append(project_root)
 
 from size_optimization.exp_utils import (
     seed_set, create_directories, evaluate_sram,
-    CompositeSRAMParameterSpace, get_composite_initial_params,
+    CompositeSRAMParameterSpace, get_composite_initial_params, BestTracker,
 )
 
 
@@ -35,9 +35,7 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None):
 
     _max_iter = max_iter if isinstance(max_iter, int) and max_iter > 0 else 5
 
-    best_merit = float("-inf")
-    best_params = None
-    best_result = None
+    tracker = BestTracker()
     eval_fn = external_eval_fn if external_eval_fn is not None else evaluate_sram
 
     for i in range(_max_iter):
@@ -45,16 +43,12 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None):
         params = parameter_space.convert_params(torch.tensor(x, dtype=torch.float32))
         print(f"\n[Random search] Iteration {i+1}/{_max_iter}")
         objectives, constraints, result, success = eval_fn(params)
-        if success and result:
-            merit = result.get("merit", result.get("fom", float("-inf")))
-            if merit > best_merit:
-                best_merit = merit
-                best_params = params
-                best_result = result
-                print(f"  New best merit: {best_merit:.6e}")
+        if tracker.offer(params, constraints, result, success, x=x):
+            print(f"  New incumbent: {tracker.summary()}")
 
     print("\n===== Random Search completed =====")
-    return {"params": best_params, "merit": best_merit, "result": best_result, "iteration": _max_iter}
+    print(tracker.summary())
+    return tracker.as_result(_max_iter)
 
 
 if __name__ == "__main__":
