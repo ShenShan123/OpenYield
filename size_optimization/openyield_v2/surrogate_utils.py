@@ -398,10 +398,11 @@ class TabPFNSurrogate:
             "autocast": False,
         }
         if self._new_engine_api:
-            engine_args.update(
-                differentiable_input=requires_grad,
-                task_type="regression",
-            )
+            engine_args["task_type"] = "regression"
+            # Released TabPFN 6.x-7.x engines keep gradients through
+            # ``inference_mode=False`` and have no ``differentiable_input`` keyword.
+            if "differentiable_input" in inspect.signature(self.engine.iter_outputs).parameters:
+                engine_args["differentiable_input"] = requires_grad
         iterator = self.engine.iter_outputs(**engine_args)
         all_logits = [out[0] for out in iterator]
         avg_logits = torch.mean(torch.stack(all_logits, dim=0), dim=0)
