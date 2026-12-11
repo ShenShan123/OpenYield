@@ -132,13 +132,16 @@ class SMACOptimizer(BaseOptimizer):
         print(f"===== Starting SMAC optimization, maximum simulations: {max_iter} =====")
         print(f"===== 开始SMAC优化，最大仿真次数: {max_iter} =====")
 
-        # Create SMAC scenario
-        # 创建SMAC场景
+        # Create SMAC scenario. A unique run name keeps SMAC from resuming an
+        # earlier run with the same space and budget, which would skip every trial;
+        # the seed follows the experiment's numpy seed.
+        # 创建SMAC场景；每次运行使用独立名称，种子随实验种子变化
         scenario = Scenario(
             configspace=self.cs,
+            name=f"sram_{time.strftime('%Y%m%d_%H%M%S')}_{os.getpid()}",
             deterministic=True,
             n_trials=max_iter,
-            seed=1,
+            seed=int(np.random.randint(1, 2**31 - 1)),
             output_directory=Path(project_root) / "size_optimization" / "smac3_output",
         )
 
