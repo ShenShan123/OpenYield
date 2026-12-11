@@ -35,13 +35,15 @@ Every circuit-backed evaluation checks two delay limits. Read delay must stay wi
 
 Single-objective searches rank candidates by `merit - 10 * constraint_violation`, and a failed simulation scores -100. Each search returns its best feasible design, or the least-violating design when none is feasible; the returned `merit` is the raw FoM. NSGA-II uses constrained domination, MOEA/D replaces neighbours feasibility-first, and MOBO weights expected hypervolume improvement by a feasibility model. Their Pareto sets hold only feasible designs when any exist.
 
+The read baseline is the compiler's default cell (pull-down 205 nm, length 50 nm), which lies outside the search ranges in `config_sram.yaml` (pull-down at most 135 nm, length at least 70 nm). Few searched designs therefore meet both limits: in our real-Xyce checks, 1 of 28 successful search candidates was feasible, and the returned design was usually the starting design or the least-violating candidate.
+
 Many sampled transistor sizes fail in simulation: the write does not finish inside the clock window, precharge overlaps the access, or Xyce aborts. These count as failed evaluations; the search continues.
 
 ### Budgets and run cost
 
-`max_iter` is the number of circuit evaluations for every method. NSGA-II derives an even population of `2 * round(sqrt(max_iter))`, clipped to 4–100, and runs `max_iter // population - 1` generations after the initial population. MOEA/D uses the largest four-objective weight lattice with at most `max_iter / 5` subproblems unless `--h` is given. MOBO spends `min(20, max_iter // 2)` evaluations on initial samples and the rest on acquisitions.
+`max_iter` is the search budget in circuit evaluations for every method. Single-objective methods and every `experiment.py` joint run also simulate their starting design first, so they make `max_iter + 1` simulations. NSGA-II derives an even population of `2 * round(sqrt(max_iter))`, clipped to 4–100, and runs `max_iter // population - 1` generations after the initial population. MOEA/D uses the largest four-objective weight lattice with at most `max_iter / 5` subproblems unless `--h` is given. MOBO spends `min(20, max_iter // 2)` evaluations on initial samples and the rest on acquisitions.
 
-The `demo_*.py` entry points simulate a 32-row, 1-column array. `experiment.py` sets the array size per candidate; one full-transistor 16x16 evaluation took about 30 minutes in our checks. The conda Xyce build uses threaded OpenBLAS and otherwise starts one thread per core, so set the thread counts before running several searches at once:
+The single-objective `demo_*.py` entry points simulate a 32-row, 1-column array. `demo_nsgaii.py`, `demo_moead.py`, and `demo_mobo.py` also search the array shape, as do `experiment.py` joint runs; rows range over 16–512 and columns over 16–256. Each new array shape first simulates its own read baseline. In our full-transistor checks, a 16x16 evaluation took about 20–40 minutes and a 32x32 evaluation about 65–110 minutes. The conda Xyce build uses threaded OpenBLAS and otherwise starts one thread per core, so set the thread counts before running several searches at once:
 
 ```bash
 export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
