@@ -317,17 +317,35 @@ class WordlineDriverFactory:
                  nand_nmos_width=0.18e-6, nand_pmos_width=0.27e-6,
                  # Inverter base widths (sensitive to load)
                  inv_nmos_width=0.09e-6, inv_pmos_width=0.27e-6,
-                 length=50e-9, 
+                 length=50e-9,
                  num_cols=16,  # Load parameter
-                 w_rc=False, 
+                 w_rc=False,
                  sweep_wordlinedriver=False,
                  pmos_modle_choices=None, nmos_modle_choices=None,param_model_file=None,
                  inverter_scale=None, nand_gate_scale=None,
-                 pi_res=100 @ u_Ohm, pi_cap=0.001 @ u_pF
+                 pi_res=100 @ u_Ohm, pi_cap=0.001 @ u_pF,
+                 nmos_model_inv=None, pmos_model_inv=None,
                  ):
-        
-        self.nmos_model = nmos_model
-        self.pmos_model = pmos_model
+
+        if isinstance(nmos_model, (list, tuple)):
+            nand_n = nmos_model[0]
+            default_inv_n = nmos_model[1] if len(nmos_model) > 1 else nand_n
+        else:
+            nand_n = nmos_model
+            default_inv_n = nmos_model
+        if isinstance(pmos_model, (list, tuple)):
+            nand_p = pmos_model[0]
+            default_inv_p = pmos_model[1] if len(pmos_model) > 1 else nand_p
+        else:
+            nand_p = pmos_model
+            default_inv_p = pmos_model
+
+        self.nmos_model = nand_n
+        self.pmos_model = nand_p
+        self.nand_nmos_model = nand_n
+        self.nand_pmos_model = nand_p
+        self.inv_nmos_model = default_inv_n if nmos_model_inv is None else nmos_model_inv
+        self.inv_pmos_model = default_inv_p if pmos_model_inv is None else pmos_model_inv
         
         self.nand_nmos_width = nand_nmos_width
         self.nand_pmos_width = nand_pmos_width
@@ -405,10 +423,10 @@ class WordlineDriverFactory:
             inv_nmos_width, inv_pmos_width = self._calculate_inv_width()
             
             length = self.length
-            nmos_modle_inv = self.nmos_model
-            pmos_modle_inv = self.pmos_model
-            nmos_modle_nand = self.nmos_model
-            pmos_modle_nand = self.pmos_model
+            nmos_modle_inv = self.inv_nmos_model
+            pmos_modle_inv = self.inv_pmos_model
+            nmos_modle_nand = self.nand_nmos_model
+            pmos_modle_nand = self.nand_pmos_model
 
         return {
             'nmos_model_inv': nmos_modle_inv,

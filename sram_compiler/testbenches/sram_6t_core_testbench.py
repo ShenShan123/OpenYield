@@ -438,9 +438,23 @@ class Sram6TCoreTestbench(BaseTestbench):#sram阵列测试平台，继承自Base
     def _wordline_driver(self):
         """Build the common real/replica wordline driver definition."""
         wl_config = self.sram_config.wordline_driver    #从总config类里提取wordline部分参数
+        nmos_models = wl_config.nmos_model.value
+        pmos_models = wl_config.pmos_model.value
+        nand_nmos_model = nmos_models[0] if isinstance(nmos_models, (list, tuple)) else nmos_models
+        inv_nmos_model = (
+            nmos_models[1]
+            if isinstance(nmos_models, (list, tuple)) and len(nmos_models) > 1
+            else nand_nmos_model
+        )
+        nand_pmos_model = pmos_models[0] if isinstance(pmos_models, (list, tuple)) else pmos_models
+        inv_pmos_model = (
+            pmos_models[1]
+            if isinstance(pmos_models, (list, tuple)) and len(pmos_models) > 1
+            else nand_pmos_model
+        )
         return WordlineDriverFactory(
-            nmos_model=wl_config.nmos_model.value[0],
-            pmos_model=wl_config.pmos_model.value[0],
+            nmos_model=nand_nmos_model,
+            pmos_model=nand_pmos_model,
             nand_pmos_width=wl_config.pmos_width.value[0],
             nand_nmos_width=wl_config.nmos_width.value[0],
             inv_pmos_width=wl_config.pmos_width.value[1],
@@ -454,6 +468,8 @@ class Sram6TCoreTestbench(BaseTestbench):#sram阵列测试平台，继承自Base
             pmos_modle_choices = self.sram_config.senseamp.pmos_model.choices,
             nmos_modle_choices = self.sram_config.senseamp.nmos_model.choices,
             param_model_file =self.sim_path + '/param_sweep_models.data',
+            nmos_model_inv=inv_nmos_model,
+            pmos_model_inv=inv_pmos_model,
         ).create()
 
     def create_wl_driver(self, circuit: Circuit, target_row: int):  #创造字线驱动电路函数
