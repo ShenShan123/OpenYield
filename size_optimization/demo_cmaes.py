@@ -40,28 +40,21 @@ warnings.filterwarnings("ignore")
 # ---------------------------------------------------------------------------
 class SRAMParameterSpace:
     def __init__(self, config_path="config_sram.yaml"):
-        try:
-            self._space = CompositeSRAMParameterSpace(config_path)
-            self.bounds = self._space.bounds
-        except Exception:
-            print("Warning: Config loading failed, using default 6-dim space")
-            self._space = None
-            self.bounds = torch.tensor([[0.0] * 6, [1.0] * 6])
+        self._space = CompositeSRAMParameterSpace(config_path)
+        self.bounds = self._space.bounds
 
     @property
     def dim(self):
-        return self.bounds.shape[1]
+        return self._space.dim
+
+    def get_default_normalized_vector(self):
+        return self._space.get_default_normalized_vector()
 
     def convert_params(self, x):
-        if self._space is not None:
-            return self._space.convert_params(x)
-        raise RuntimeError("CompositeSRAMParameterSpace not initialized")
+        return self._space.convert_params(x)
 
     def print_params(self, params):
-        if self._space is not None:
-            return self._space.print_params(params)
-        for k, v in params.items():
-            print(f"  {k}: {v}")
+        return self._space.print_params(params)
 
 
 # ---------------------------------------------------------------------------

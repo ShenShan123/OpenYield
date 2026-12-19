@@ -39,7 +39,7 @@ from size_optimization.exp_utils import (
     CompositeSRAMParameterSpace, apply_params_to_sram_config,
     PERIPHERAL_ALL_KEYS, get_composite_initial_params,
     BaselineCalibrationError, BestTracker, constraint_violation, default_delay_limits,
-    delay_slacks, search_merit,
+    delay_slacks, search_merit, _validate_normalized_vector, get_default_normalized_vector,
 )
 from utils import estimate_total_area, estimate_bitcell_area, estimate_array_area, estimate_scaled_array_area
 
@@ -163,21 +163,34 @@ class JointParameterSpace:
         self.bounds = torch.cat([prefix, base_space.bounds], dim=1)
 
     def convert_params(self, x):
-        if isinstance(x, torch.Tensor):
-            if x.dim() > 1:
-                x = x.flatten()
-        else:
-            x = torch.tensor(x, dtype=torch.float32)
-        row_idx = int(float(x[0]) * len(self.row_choices))
-        col_idx = int(float(x[1]) * len(self.column_choices))
+        vals = _validate_normalized_vector(x, self.dim, self.__class__.__name__)
+        row_idx = int(vals[0] * len(self.row_choices))
+        col_idx = int(vals[1] * len(self.column_choices))
         row_idx = max(0, min(row_idx, len(self.row_choices) - 1))
         col_idx = max(0, min(col_idx, len(self.column_choices) - 1))
         rows = self.row_choices[row_idx]
         cols = self.column_choices[col_idx]
-        params = self.base_space.convert_params(x[2:])
+        params = self.base_space.convert_params(vals[2:])
         params["rows"] = rows
         params["cols"] = cols
         return params
+
+    def get_default_normalized_vector(self, rows=16, cols=16):
+        def _index_value(index, length):
+            if length <= 1:
+                return 0.0
+            value = (index + 0.01) / float(length)
+            if value >= 1.0:
+                value = (length - 0.01) / float(length)
+            return max(0.0, float(value))
+
+        row_idx = self.row_choices.index(rows) if rows in self.row_choices else 0
+        col_idx = self.column_choices.index(cols) if cols in self.column_choices else 0
+        prefix = [
+            _index_value(row_idx, len(self.row_choices)),
+            _index_value(col_idx, len(self.column_choices)),
+        ]
+        return prefix + get_default_normalized_vector(self.base_space, rows=rows, cols=cols)
 
     @property
     def dim(self):
@@ -1282,13 +1295,12 @@ class TwoStageOptimizer:
         return np.array([x_row, x_col] + bc_x + periph_x, dtype=float)
 
     def _decode_joint_vector(self, x):
-        x = np.array(x, dtype=float)
-        if x.size < 2:
-            return None
+        expected_dim = 2 + self.param_space.dim
+        vals = _validate_normalized_vector(x, expected_dim, f"{self.__class__.__name__}._decode_joint_vector")
         row_count = len(self.arch_space.row_choices)
         col_count = len(self.arch_space.column_choices)
-        row_idx = int(x[0] * row_count)
-        col_idx = int(x[1] * col_count)
+        row_idx = int(vals[0] * row_count)
+        col_idx = int(vals[1] * col_count)
         row_idx = max(0, min(row_idx, row_count - 1))
         col_idx = max(0, min(col_idx, col_count - 1))
         rows = self.arch_space.row_choices[row_idx]
@@ -1297,8 +1309,7 @@ class TwoStageOptimizer:
         if self.arch_space.total_bits % array_capacity != 0:
             return None
         num_arrays = self.arch_space.total_bits // array_capacity
-        params_tensor = torch.tensor(x[2:], dtype=torch.float32)
-        params = self.param_space.convert_params(params_tensor)
+        params = self.param_space.convert_params(vals[2:])
         return rows, cols, num_arrays, params, array_capacity, row_idx, col_idx
 
     def run_joint_optimization(self, max_iter=200, algorithm="SA"):

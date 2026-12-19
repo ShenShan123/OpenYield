@@ -30,27 +30,26 @@ subcircuit:
       pmos_width:
         type: "continuous list"   # 参数类型：连续型列表 / Parameter type: continuous list
         names: ["pu"]           # PMOS device names
-        upper: [1.0e-6]         # 参数范围上界
-        lower: [4.5e-8]         # 参数范围下界 (min ~45nm, matching PMOS_VTL min width)
-        default: [9e-8]           # 默认值：基准pu宽度 / Default value: base pd width
+        upper: [1.08e-7]        # 参数范围上界 (与 sram_6t_cell.yaml 对齐)
+        lower: [7.2e-8]         # 参数范围下界 (与 sram_6t_cell.yaml 对齐)
+        default: [9e-8]         # 默认值：基准pu宽度 / Default value: base pu width
         description: "Pull-up transistor width / 上拉晶体管宽度"
         other_default: 4.5e-8     # 其他PMOS名字不为'pu'时候的设置
-        
+
       nmos_width:
         type: "continuous list"               # 参数类型：连续型 / Parameter type: continuous
         names: ['pd', 'pg']                   # NMOS器件名字
-        upper: [1.35e-7, 2.025e-7]            # 参数范围上界 
-        lower: [4.5e-8, 6.75e-8]            # 参数范围下界
-        default: [9.0e-8, 1.35e-7]            # 默认值
-        description: "Pull-up, pull-down transistor width / 上拉晶体管宽度"
+        upper: [2.46e-7, 1.62e-7]             # 参数范围上界 (与 sram_6t_cell.yaml 对齐)
+        lower: [1.64e-7, 1.08e-7]             # 参数范围下界 (与 sram_6t_cell.yaml 对齐)
+        default: [2.05e-7, 1.35e-7]           # 默认值 (与 sram_6t_cell.yaml 对齐)
+        description: "Pull-down, pass-gate transistor width / 下拉与传输晶体管宽度"
         other_default: 4.5e-8     # 其他NMOS名字不为'pd' 或 'pg' 时候的设置
 
-        
       length:
         type: "continuous value"     # 参数类型：连续型标量 / Parameter type: continuous scalar
         names: 'l'                   # L 怎么弄暂时没想好，先全都用1个值
-        upper: 1e-7                       
-        lower: 3e-8                
+        upper: 6.0e-8                # 参数范围上界 (与 sram_6t_cell.yaml 对齐)
+        lower: 4.5e-8                # 参数范围下界 (与 sram_6t_cell.yaml 对齐)
         default: 50e-9
         description: "Transistor channel length / 晶体管沟道长度"
         

@@ -54,28 +54,21 @@ warnings.filterwarnings("ignore")
 # ---------------------------------------------------------------------------
 class SRAMParameterSpace:
     def __init__(self, config_path="config_sram.yaml"):
-        try:
-            self._space = CompositeSRAMParameterSpace(config_path)
-            self.bounds = self._space.bounds
-        except Exception:
-            print("Warning: Config loading failed, using default 6-dim space")
-            self._space = None
-            self.bounds = torch.tensor([[0.0] * 6, [1.0] * 6])
+        self._space = CompositeSRAMParameterSpace(config_path)
+        self.bounds = self._space.bounds
 
     @property
     def dim(self):
-        return self.bounds.shape[1]
+        return self._space.dim
+
+    def get_default_normalized_vector(self):
+        return self._space.get_default_normalized_vector()
 
     def convert_params(self, x):
-        if self._space is not None:
-            return self._space.convert_params(x)
-        raise RuntimeError("CompositeSRAMParameterSpace not initialized")
+        return self._space.convert_params(x)
 
     def print_params(self, params):
-        if self._space is not None:
-            return self._space.print_params(params)
-        for k, v in params.items():
-            print(f"  {k}: {v}")
+        return self._space.print_params(params)
 
 
 # ---------------------------------------------------------------------------
@@ -179,21 +172,22 @@ class TSSBOOptimizer:
         g = 0  # generation counter
 
         # ---- optional initial point ----
-        if initial_params is not None:
-            x_01 = get_default_normalized_vector(self.parameter_space)
-            if x_01:
-                x_01 = torch.tensor(x_01, dtype=torch.float32)
-            else:
-                x_01 = torch.rand(self.dim)
+        if initial_params is not None and max_iter > 0:
+            default_vec = get_default_normalized_vector(self.parameter_space)
+            if len(default_vec) != self.dim:
+                raise ValueError(
+                    f"TSSBOOptimizer expected {self.dim}-dim default vector, got {len(default_vec)}"
+                )
+            x_01 = torch.tensor(default_vec, dtype=torch.float32)
             batch_results = self._eval_batch(x_01.unsqueeze(0), eval_fn)
             _, _, _, success, score, _ = batch_results[0]
             if success:
                 x_tss = self._to_tss(x_01)
                 y_scalar = -score  # tSS-BO minimises
                 self.subspace.set_new_mean(x_tss, y_scalar)
-                self.subspace.mean_f = torch.tensor(y_scalar)
+                self.subspace.mean_f = torch.tensor(y_scalar, dtype=torch.float32)
                 self.eval_x = torch.cat([self.eval_x, x_01.unsqueeze(0)])
-                self.eval_y = torch.cat([self.eval_y, torch.tensor([y_scalar])])
+                self.eval_y = torch.cat([self.eval_y, torch.tensor([y_scalar], dtype=torch.float32)])
             iteration += 1
 
         # ---- main iterations ----
@@ -322,20 +316,21 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=400, **kwargs):
     create_directories()
 
     # Resolve parameter space and eval backend
-    if problem is not None:
-        try:
-            parameter_space, eval_fn, _ = problem
-        except Exception:
-            parameter_space = SRAMParameterSpace(config_path)
-            eval_fn = evaluate_sram
+    if problem is not None and isinstance(problem, (tuple, list)) and len(problem) >= 2:
+        parameter_space, eval_fn = problem[0], problem[1]
     else:
         parameter_space = SRAMParameterSpace(config_path)
         eval_fn = evaluate_sram
 
     dim = parameter_space.dim
 
-    # Initial params
-    initial_params = get_composite_initial_params()
+    # Initial params derived from the active parameter space's default vector
+    default_vec = get_default_normalized_vector(parameter_space)
+    if len(default_vec) != dim:
+        raise ValueError(
+            f"demo_tssbo.main expected {dim}-dim default vector, got {len(default_vec)}"
+        )
+    initial_params = parameter_space.convert_params(torch.tensor(default_vec, dtype=torch.float32))
 
     # Pre-evaluate initial point for baseline
     print("Pre-evaluating initial point for baseline...")

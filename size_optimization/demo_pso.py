@@ -83,7 +83,7 @@ class PSOOptimizer:
 
         # Convert to torch.Tensor
         # 转换为torch.Tensor
-        x_tensor = torch.tensor(x, dtype=torch.float32)
+        x_tensor = torch.tensor(x, dtype=torch.float64)
 
         # Convert parameters
         # 转换参数
@@ -127,9 +127,11 @@ class PSOOptimizer:
         particles = np.random.uniform(lb, ub, (population_size, self.dim))
         velocities = np.random.uniform(-0.5, 0.5, (population_size, self.dim))
         default_x = get_default_normalized_vector(self.parameter_space)
-        if default_x:
-            for i in range(min(len(default_x), self.dim)):
-                particles[0, i] = default_x[i]
+        if len(default_x) != self.dim:
+            raise ValueError(
+                f"PSOOptimizer expected {self.dim}-dim default vector, got {len(default_x)}"
+            )
+        particles[0, :] = np.asarray(default_x, dtype=float)
 
         # Initialize fitness
         # 初始化适应度
@@ -162,9 +164,9 @@ class PSOOptimizer:
 
                 particles[particle_idx] = particles[particle_idx] + velocities[particle_idx]
                 particles[particle_idx] = np.clip(particles[particle_idx], lb, ub)
-            if np.random.random() < reinit_prob:
-                particles[particle_idx] = np.random.uniform(lb, ub, self.dim)
-                velocities[particle_idx] = np.random.uniform(-0.5, 0.5, self.dim)
+                if np.random.random() < reinit_prob:
+                    particles[particle_idx] = np.random.uniform(lb, ub, self.dim)
+                    velocities[particle_idx] = np.random.uniform(-0.5, 0.5, self.dim)
 
             # Evaluate current particle
             # 评估当前粒子
@@ -173,7 +175,7 @@ class PSOOptimizer:
             print(f"\n===== PSO仿真 {sim_counter + 1}/{max_iter} =====")
             print(f"评估粒子 {particle_idx + 1}/{population_size}")
 
-            x_tensor = torch.tensor(particles[particle_idx], dtype=torch.float32)
+            x_tensor = torch.tensor(particles[particle_idx], dtype=torch.float64)
             params = self.parameter_space.convert_params(x_tensor)
 
             print("Current parameters:")
@@ -251,9 +253,14 @@ def main(config_path="config_sram.yaml", problem=None, max_iter=None):  # 添加
         parameter_space = CompositeSRAMParameterSpace(config_path)  # 支持配置文件
         external_eval_fn = None
 
-    # Define initial parameters (bitcell + peripheral circuits from YAML)
-    # 定义初始参数（从YAML获取bitcell + 外围电路参数）
-    initial_params = get_composite_initial_params()
+    # Define initial parameters from the active parameter space's default vector
+    # 定义初始参数（从当前参数空间的默认归一化向量解码，兼容 24 维和 26 维联合空间）
+    default_vec = get_default_normalized_vector(parameter_space)
+    if len(default_vec) != parameter_space.dim:
+        raise ValueError(
+            f"demo_pso.main expected {parameter_space.dim}-dim default vector, got {len(default_vec)}"
+        )
+    initial_params = parameter_space.convert_params(default_vec)
 
     print("Running initial point simulation to get baseline performance...")
     print("运行初始点仿真以获得基准性能...")

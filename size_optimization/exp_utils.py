@@ -25,7 +25,7 @@ from functools import lru_cache
 from pathlib import Path
 import matplotlib.pyplot as plt
 from mpl_toolkits.mplot3d import Axes3D
-from typing import Dict, List, Any, Union, Tuple
+from typing import Dict, List, Any, Union, Tuple, Optional
 from abc import ABC, abstractmethod
 from config import SRAM_CONFIG
 
@@ -353,6 +353,49 @@ def estimate_scaled_total_area(params, num_rows=32, num_cols=1, num_arrays=1, dr
     )
 
 
+def _validate_normalized_vector(x, expected_dim: int, space_name: str) -> List[float]:
+    """Validate and convert a normalized parameter vector to float64 Python floats."""
+    if torch is not None and isinstance(x, torch.Tensor):
+        if x.dim() > 2 or (x.dim() == 2 and x.shape[0] != 1):
+            raise ValueError(
+                f"{space_name}.convert_params expected 1D vector of length {expected_dim}, "
+                f"got tensor shape {tuple(x.shape)}"
+            )
+        arr = x.detach().cpu().reshape(-1).tolist()
+    elif isinstance(x, np.ndarray):
+        if x.ndim > 2 or (x.ndim == 2 and x.shape[0] != 1):
+            raise ValueError(
+                f"{space_name}.convert_params expected 1D vector of length {expected_dim}, "
+                f"got array shape {x.shape}"
+            )
+        arr = x.reshape(-1).tolist()
+    elif isinstance(x, (list, tuple)):
+        if len(x) > 0 and isinstance(x[0], (list, tuple, np.ndarray)):
+            if len(x) != 1:
+                raise ValueError(
+                    f"{space_name}.convert_params expected 1D vector of length {expected_dim}, "
+                    f"got nested sequence of outer length {len(x)}"
+                )
+            arr = list(x[0])
+        else:
+            arr = list(x)
+    else:
+        arr = list(x)
+
+    if len(arr) != expected_dim:
+        raise ValueError(
+            f"{space_name}.convert_params expected {expected_dim} values, got {len(arr)}"
+        )
+
+    vals = [float(v) for v in arr]
+    for idx, val in enumerate(vals):
+        if not math.isfinite(val):
+            raise ValueError(
+                f"{space_name}.convert_params received non-finite value at index {idx}: {val}"
+            )
+    return vals
+
+
 def get_default_normalized_vector(parameter_space, rows=16, cols=16):
     def _index_value(index, length):
         if length <= 1:
@@ -372,39 +415,52 @@ def get_default_normalized_vector(parameter_space, rows=16, cols=16):
         if cols in parameter_space.column_choices:
             col_idx = parameter_space.column_choices.index(cols)
         prefix = [_index_value(row_idx, len(parameter_space.row_choices)), _index_value(col_idx, len(parameter_space.column_choices))]
-        return prefix + get_default_normalized_vector(parameter_space.base_space, rows=rows, cols=cols)
-
-    if not hasattr(parameter_space, "param_info"):
+        vec = prefix + get_default_normalized_vector(parameter_space.base_space, rows=rows, cols=cols)
+    elif callable(getattr(parameter_space, "get_default_normalized_vector", None)):
+        vec = list(parameter_space.get_default_normalized_vector())
+    elif getattr(parameter_space, "_space", None) is not None:
+        vec = get_default_normalized_vector(parameter_space._space, rows=rows, cols=cols)
+    elif getattr(parameter_space, "_modified_space", None) is not None:
+        vec = get_default_normalized_vector(parameter_space._modified_space, rows=rows, cols=cols)
+    elif hasattr(parameter_space, "param_info"):
+        vec = []
+        for param_name, info in parameter_space.param_info.items():
+            if info["type"] == "continuous_list":
+                default = info["default"]
+                for i in range(info["count"]):
+                    default_val = default[i] if isinstance(default, (list, tuple)) else default
+                    lower = info["lower"][i] if isinstance(info["lower"], (list, tuple)) else info["lower"]
+                    upper = info["upper"][i] if isinstance(info["upper"], (list, tuple)) else info["upper"]
+                    if float(upper) == float(lower):
+                        vec.append(0.0)
+                    else:
+                        vec.append(float((float(default_val) - float(lower)) / (float(upper) - float(lower))))
+            elif info["type"] == "continuous_scalar":
+                default_val = info["default"][0] if isinstance(info["default"], (list, tuple)) else info["default"]
+                lower = info["lower"]
+                upper = info["upper"]
+                if float(upper) == float(lower):
+                    vec.append(0.0)
+                else:
+                    vec.append(float((float(default_val) - float(lower)) / (float(upper) - float(lower))))
+            elif info["type"] == "categorical_list":
+                defaults = info["default"]
+                for i in range(info["count"]):
+                    default_val = defaults[i] if isinstance(defaults, (list, tuple)) else defaults
+                    choices = info["choices"]
+                    idx = choices.index(default_val) if default_val in choices else 0
+                    vec.append(_index_value(idx, len(choices)))
+    else:
         return []
 
-    x = []
-    for param_name, info in parameter_space.param_info.items():
-        if info["type"] == "continuous_list":
-            default = info["default"]
-            for i in range(info["count"]):
-                default_val = default[i] if isinstance(default, (list, tuple)) else default
-                lower = info["lower"][i] if isinstance(info["lower"], (list, tuple)) else info["lower"]
-                upper = info["upper"][i] if isinstance(info["upper"], (list, tuple)) else info["upper"]
-                if float(upper) == float(lower):
-                    x.append(0.0)
-                else:
-                    x.append(float((float(default_val) - float(lower)) / (float(upper) - float(lower))))
-        elif info["type"] == "continuous_scalar":
-            default_val = info["default"][0] if isinstance(info["default"], (list, tuple)) else info["default"]
-            lower = info["lower"]
-            upper = info["upper"]
-            if float(upper) == float(lower):
-                x.append(0.0)
-            else:
-                x.append(float((float(default_val) - float(lower)) / (float(upper) - float(lower))))
-        elif info["type"] == "categorical_list":
-            defaults = info["default"]
-            for i in range(info["count"]):
-                default_val = defaults[i] if isinstance(defaults, (list, tuple)) else defaults
-                choices = info["choices"]
-                idx = choices.index(default_val) if default_val in choices else 0
-                x.append(_index_value(idx, len(choices)))
-    return x
+    if hasattr(parameter_space, "dim"):
+        expected_dim = int(parameter_space.dim)
+        if len(vec) != expected_dim:
+            raise ValueError(
+                f"get_default_normalized_vector expected {expected_dim} values for "
+                f"{type(parameter_space).__name__}, got {len(vec)}"
+            )
+    return vec
 
 
 def get_default_transistor_features(parameter_space, split_nmos=False):
@@ -506,11 +562,16 @@ class ConfigLoader:
 
     def _get_default_config(self) -> Dict:
         """获取默认配置"""
-        return {"sim_params": {"vdd": 1.0, "temperature": 27, "num_rows": 32, "num_cols": 1, "monte_carlo_runs": 1, "timeout": 120}, "pdk": {"path": "tran_models/models_TT.spice"}, "subcircuit": {"name": "SRAM_6T_Cell", "parameter_space": {"parameters": {"pmos_width": {"type": "continuous list", "names": ["pu"], "upper": [1.35e-7], "lower": [4.5e-8], "default": [9e-8]}, "nmos_width": {"type": "continuous list", "names": ["pd", "pg"], "upper": [3.075e-7, 2.025e-7], "lower": [1.025e-7, 6.75e-8], "default": [2.05e-7, 1.35e-7]}, "length": {"type": "continuous value", "names": "l", "upper": 1e-7, "lower": 3e-8, "default": 50e-9}, "nmos_model": {"type": "categorical list", "names": ["pd", "pg"], "choices": ["NMOS_VTL", "NMOS_VTG", "NMOS_VTH"], "default": ["NMOS_VTG", "NMOS_VTG"]}, "pmos_model": {"type": "categorical list", "names": ["pu"], "choices": ["PMOS_VTL", "PMOS_VTG", "PMOS_VTH"], "default": ["PMOS_VTG"]}}}}}
+        return {"sim_params": {"vdd": 1.0, "temperature": 27, "num_rows": 32, "num_cols": 1, "monte_carlo_runs": 1, "timeout": 120}, "pdk": {"path": "tran_models/models_TT.spice"}, "subcircuit": {"name": "SRAM_6T_Cell", "parameter_space": {"parameters": {"pmos_width": {"type": "continuous list", "names": ["pu"], "upper": [1.08e-7], "lower": [7.2e-8], "default": [9e-8]}, "nmos_width": {"type": "continuous list", "names": ["pd", "pg"], "upper": [2.46e-7, 1.62e-7], "lower": [1.64e-7, 1.08e-7], "default": [2.05e-7, 1.35e-7]}, "length": {"type": "continuous value", "names": "l", "upper": 6.0e-8, "lower": 4.5e-8, "default": 50e-9}, "nmos_model": {"type": "categorical list", "names": ["pd", "pg"], "choices": ["NMOS_VTL", "NMOS_VTG", "NMOS_VTH"], "default": ["NMOS_VTG", "NMOS_VTG"]}, "pmos_model": {"type": "categorical list", "names": ["pu"], "choices": ["PMOS_VTL", "PMOS_VTG", "PMOS_VTH"], "default": ["PMOS_VTG"]}}}}}
 
     def get_subcircuit_config(self) -> Dict:
         """获取子电路配置"""
         return self.config.get("subcircuit", {})
+
+
+DEFAULT_6T_CELL_YAML = (
+    Path(__file__).resolve().parent.parent / "sram_compiler" / "config_yaml" / "sram_6t_cell.yaml"
+)
 
 
 class ModifiedSRAMParameterSpace:
@@ -519,52 +580,179 @@ class ModifiedSRAMParameterSpace:
     SRAM参数空间类，支持处理多维张量和配置文件
     """
 
-    def __init__(self, config_path: str = "config_sram.yaml"):
+    def __init__(
+        self,
+        config_path: str = "config_sram.yaml",
+        cell_yaml_path: Optional[Union[str, Path]] = None,
+    ):
         """
         初始化参数空间
-        Initialize parameter space
+        Initialize parameter space from the authoritative 6T cell YAML.
         """
         self.config_loader = ConfigLoader(config_path)
-        self.algorithm_min_length = 70e-9
-        self.param_config = self.config_loader.get_subcircuit_config().get("parameter_space", {}).get("parameters", {})
+        self.cell_yaml_path = self._resolve_cell_yaml_path(config_path, cell_yaml_path)
+        with open(self.cell_yaml_path, "r", encoding="utf-8") as f:
+            cell_doc = yaml.safe_load(f) or {}
+        if "SRAM_6T_CELL" not in cell_doc or "parameters" not in cell_doc["SRAM_6T_CELL"]:
+            raise ValueError(
+                f"Expected 'SRAM_6T_CELL.parameters' in cell YAML {self.cell_yaml_path}"
+            )
+        self.param_config = cell_doc["SRAM_6T_CELL"]["parameters"]
         self.param_info = self._parse_parameters()
         self.bounds = self._create_bounds()
 
         # 为了兼容原始代码，保留原始属性
         self._setup_legacy_attributes()
 
+    @property
+    def dim(self) -> int:
+        return int(self.bounds.shape[1])
+
+    @staticmethod
+    def _resolve_cell_yaml_path(
+        config_path: Optional[Union[str, Path]],
+        cell_yaml_path: Optional[Union[str, Path]],
+    ) -> Path:
+        if cell_yaml_path is not None:
+            return Path(cell_yaml_path)
+        if config_path:
+            candidate = Path(config_path)
+            if candidate.is_file():
+                try:
+                    with open(candidate, "r", encoding="utf-8") as f:
+                        loaded = yaml.safe_load(f) or {}
+                    if isinstance(loaded, dict) and "SRAM_6T_CELL" in loaded:
+                        return candidate
+                except Exception:
+                    pass
+        return DEFAULT_6T_CELL_YAML
+
+    @staticmethod
+    def _normalize_names(raw_names: Any) -> List[str]:
+        if isinstance(raw_names, (list, tuple)):
+            return [str(n).strip().lower() for n in raw_names]
+        return [str(raw_names).strip().lower()]
+
+    @staticmethod
+    def _extract_named_continuous(section: Dict[str, Any], target_name: str, label: str) -> Tuple[float, float, float]:
+        names = ModifiedSRAMParameterSpace._normalize_names(section.get("names", []))
+        if target_name not in names:
+            raise ValueError(f"Missing '{target_name}' in {label}.names ({names})")
+        idx = names.index(target_name)
+
+        def _pick(field_name: str) -> float:
+            raw = section[field_name]
+            if isinstance(raw, (list, tuple)):
+                if idx >= len(raw):
+                    raise ValueError(f"{label}.{field_name} has length {len(raw)}, expected index {idx} for '{target_name}'")
+                val = float(raw[idx])
+            else:
+                val = float(raw)
+            return val
+
+        lo = _pick("lower")
+        hi = _pick("upper")
+        default_field = "value" if "value" in section else "default"
+        val = _pick(default_field)
+        if not (math.isfinite(lo) and math.isfinite(hi) and math.isfinite(val)):
+            raise ValueError(f"{label} ({target_name}) has non-finite bound/default: lower={lo}, upper={hi}, value={val}")
+        if lo <= 0.0 or lo > hi:
+            raise ValueError(f"{label} ({target_name}) has invalid bounds: lower={lo}, upper={hi}")
+        if val < lo or val > hi:
+            raise ValueError(
+                f"{label} ({target_name}) default value {val} is outside bounds [{lo}, {hi}]"
+            )
+        return lo, hi, val
+
+    @staticmethod
+    def _extract_named_categorical(
+        section: Dict[str, Any], target_name: str, label: str
+    ) -> Tuple[List[str], str]:
+        names = ModifiedSRAMParameterSpace._normalize_names(section.get("names", []))
+        if target_name not in names:
+            raise ValueError(f"Missing '{target_name}' in {label}.names ({names})")
+        idx = names.index(target_name)
+        choices = [str(c) for c in section.get("choices", [])]
+        if not choices:
+            raise ValueError(f"{label} ({target_name}) must define non-empty choices")
+        default_field = "value" if "value" in section else "default"
+        raw = section[default_field]
+        if isinstance(raw, (list, tuple)):
+            if idx >= len(raw):
+                raise ValueError(f"{label}.{default_field} has length {len(raw)}, expected index {idx} for '{target_name}'")
+            val = str(raw[idx])
+        else:
+            val = str(raw)
+        if val not in choices:
+            raise ValueError(f"{label} ({target_name}) default '{val}' not in choices {choices}")
+        return choices, val
+
     def _parse_parameters(self) -> Dict:
-        """解析参数配置"""
-        param_info = {}
+        """解析参数配置（严格按器件名称从 6T 单元 YAML 读取）"""
+        pu_lo, pu_hi, pu_val = self._extract_named_continuous(
+            self.param_config["pmos_width"], "pu", "SRAM_6T_CELL.parameters.pmos_width"
+        )
+        pd_lo, pd_hi, pd_val = self._extract_named_continuous(
+            self.param_config["nmos_width"], "pd", "SRAM_6T_CELL.parameters.nmos_width"
+        )
+        pg_lo, pg_hi, pg_val = self._extract_named_continuous(
+            self.param_config["nmos_width"], "pg", "SRAM_6T_CELL.parameters.nmos_width"
+        )
+        l_lo, l_hi, l_val = self._extract_named_continuous(
+            self.param_config["length"], "l", "SRAM_6T_CELL.parameters.length"
+        )
+        nmos_choices, pd_mod = self._extract_named_categorical(
+            self.param_config["nmos_model"], "pd", "SRAM_6T_CELL.parameters.nmos_model"
+        )
+        _, pg_mod = self._extract_named_categorical(
+            self.param_config["nmos_model"], "pg", "SRAM_6T_CELL.parameters.nmos_model"
+        )
+        pmos_choices, pu_mod = self._extract_named_categorical(
+            self.param_config["pmos_model"], "pu", "SRAM_6T_CELL.parameters.pmos_model"
+        )
 
-        for param_name, param_config in self.param_config.items():
-            param_type = param_config["type"]
-
-            if param_type == "continuous list":
-                names = param_config["names"]
-                upper = param_config["upper"]
-                lower = param_config["lower"]
-                default = param_config["default"]
-
-                param_info[param_name] = {"type": "continuous_list", "names": names, "upper": upper, "lower": lower, "default": default, "other_default": param_config.get("other_default", 0.0), "count": len(names)}
-
-            elif param_type == "continuous value":
-                upper = float(param_config["upper"])
-                lower = float(param_config["lower"])
-                default = float(param_config["default"]) if not isinstance(param_config["default"], (list, tuple)) else float(param_config["default"][0])
-                if param_name == "length":
-                    lower = min(upper, max(lower, self.algorithm_min_length))
-                    default = min(upper, max(default, lower))
-                param_info[param_name] = {"type": "continuous_scalar", "names": param_config["names"], "upper": upper, "lower": lower, "default": default, "count": 1}
-
-            elif param_type == "categorical list":
-                names = param_config["names"]
-                choices = param_config["choices"]
-                default = param_config["default"]
-
-                param_info[param_name] = {"type": "categorical_list", "names": names, "choices": choices, "default": default, "count": len(names)}
-
-        return param_info
+        return {
+            "pmos_width": {
+                "type": "continuous_list",
+                "names": ["pu"],
+                "lower": [pu_lo],
+                "upper": [pu_hi],
+                "default": [pu_val],
+                "other_default": 0.0,
+                "count": 1,
+            },
+            "nmos_width": {
+                "type": "continuous_list",
+                "names": ["pd", "pg"],
+                "lower": [pd_lo, pg_lo],
+                "upper": [pd_hi, pg_hi],
+                "default": [pd_val, pg_val],
+                "other_default": 0.0,
+                "count": 2,
+            },
+            "length": {
+                "type": "continuous_scalar",
+                "names": "l",
+                "lower": l_lo,
+                "upper": l_hi,
+                "default": l_val,
+                "count": 1,
+            },
+            "nmos_model": {
+                "type": "categorical_list",
+                "names": ["pd", "pg"],
+                "choices": nmos_choices,
+                "default": [pd_mod, pg_mod],
+                "count": 2,
+            },
+            "pmos_model": {
+                "type": "categorical_list",
+                "names": ["pu"],
+                "choices": pmos_choices,
+                "default": [pu_mod],
+                "count": 1,
+            },
+        }
 
     def _create_bounds(self) -> torch.Tensor:
         """创建参数边界"""
@@ -649,17 +837,43 @@ class ModifiedSRAMParameterSpace:
 
         return [pu_range, pd_range, pg_range, length_range, nmos_choices, pmos_choices]
 
+    def get_default_normalized_vector(self) -> List[float]:
+        """Return default normalized vector matching this bitcell space."""
+        def _index_value(index, length):
+            if length <= 1:
+                return 0.0
+            value = (index + 0.01) / float(length)
+            if value >= 1.0:
+                value = (length - 0.01) / float(length)
+            return max(0.0, float(value))
+
+        vec: List[float] = []
+        for _, info in self.param_info.items():
+            if info["type"] == "continuous_list":
+                for i in range(info["count"]):
+                    lo = float(info["lower"][i])
+                    hi = float(info["upper"][i])
+                    dv = float(info["default"][i])
+                    vec.append(0.0 if hi == lo else (dv - lo) / (hi - lo))
+            elif info["type"] == "continuous_scalar":
+                lo = float(info["lower"])
+                hi = float(info["upper"])
+                dv = float(info["default"])
+                vec.append(0.0 if hi == lo else (dv - lo) / (hi - lo))
+            elif info["type"] == "categorical_list":
+                choices = info["choices"]
+                for i in range(info["count"]):
+                    dv = info["default"][i]
+                    idx = choices.index(dv) if dv in choices else 0
+                    vec.append(_index_value(idx, len(choices)))
+        return vec
+
     def convert_params(self, x, categorical_indices: bool = False):
         """
         Convert parameters based on configuration
         根据配置转换参数
         """
-        # 确保x是1D张量
-        if isinstance(x, torch.Tensor):
-            if x.dim() > 1:
-                x = x.flatten()
-        else:
-            x = torch.tensor(x, dtype=torch.float32)
+        vals = _validate_normalized_vector(x, self.dim, self.__class__.__name__)
 
         params = {}
         dim_idx = 0
@@ -669,7 +883,9 @@ class ModifiedSRAMParameterSpace:
                 # 连续型列表参数
                 for i, name in enumerate(info["names"]):
                     # 从[0,1]映射到实际范围
-                    val = info["lower"][i] + x[dim_idx] * (info["upper"][i] - info["lower"][i])
+                    lo = float(info["lower"][i])
+                    hi = float(info["upper"][i])
+                    val = lo + vals[dim_idx] * (hi - lo)
 
                     if param_name == "nmos_width":
                         if name == "pd":
@@ -686,7 +902,7 @@ class ModifiedSRAMParameterSpace:
                 # 连续型标量参数
                 upper = float(info["upper"])
                 lower = float(info["lower"])
-                val = lower + x[dim_idx] * (upper - lower)
+                val = lower + vals[dim_idx] * (upper - lower)
 
                 if param_name == "length":
                     params["length"] = float(val)
@@ -697,7 +913,7 @@ class ModifiedSRAMParameterSpace:
             elif info["type"] == "categorical_list":
                 # 分类型列表参数
                 for i, name in enumerate(info["names"]):
-                    val = float(x[dim_idx])
+                    val = float(vals[dim_idx])
                     if categorical_indices:
                         val = categorical_index_to_normalized(val, info["choices"])
                     if val > 1.0:
@@ -912,10 +1128,14 @@ class CompositeSRAMParameterSpace:
     parameters (same as ModifiedSRAMParameterSpace), followed by peripheral dims.
     """
 
-    def __init__(self, config_path: str = "config_sram.yaml"):
+    def __init__(
+        self,
+        config_path: str = "config_sram.yaml",
+        cell_yaml_path: Optional[Union[str, Path]] = None,
+    ):
         # Bitcell base space
-        self.bitcell_space = ModifiedSRAMParameterSpace(config_path)
-        self.bitcell_dim = self.bitcell_space.bounds.shape[1]
+        self.bitcell_space = ModifiedSRAMParameterSpace(config_path, cell_yaml_path=cell_yaml_path)
+        self.bitcell_dim = self.bitcell_space.dim
 
         # Build peripheral parameter info (仅变量维度参与优化)
         self.peripheral_defs = PERIPHERAL_PARAM_DEFS          # 变量参数
@@ -958,23 +1178,16 @@ class CompositeSRAMParameterSpace:
         前 bitcell_dim 维 -> bitcell 参数，后 peripheral_dim 维 -> 外围电路变量参数。
         常量参数自动以固定值注入（不占优化维度）。
         """
-        if isinstance(x, torch.Tensor):
-            if x.dim() > 1:
-                x = x.flatten()
-        else:
-            x = torch.tensor(x, dtype=torch.float32)
+        vals = _validate_normalized_vector(x, self.dim, self.__class__.__name__)
 
         # --- Bitcell params ---
-        bc_x = x[:self.bitcell_dim]
+        bc_x = vals[:self.bitcell_dim]
         params = self.bitcell_space.convert_params(bc_x)
 
         # --- Peripheral variable params (仅变量参数从优化向量取值) ---
-        periph_x = x[self.bitcell_dim:]
+        periph_x = vals[self.bitcell_dim:]
         for i, pdef in enumerate(self.peripheral_defs):
-            if i < len(periph_x):
-                val = float(periph_x[i])
-            else:
-                val = 0.5  # fallback to midpoint
+            val = float(periph_x[i])
 
             if pdef["type"] == "continuous":
                 actual = pdef["lower"] + val * (pdef["upper"] - pdef["lower"])

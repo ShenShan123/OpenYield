@@ -66,39 +66,29 @@ class SRAMParameterSpace:
         初始化SRAM参数空间
         """
         # 使用复合参数空间（bitcell + 外围电路）
-        try:
-            self._modified_space = CompositeSRAMParameterSpace(config_path)
-            self.bounds = self._modified_space.bounds
-        except Exception:
-            # 如果配置加载失败，使用原始默认值
-            print("Warning: Config loading failed, using default parameters")
-            self._modified_space = None
-            lower_bounds = [0, 0, 0, 0, 0, 0]
-            upper_bounds = [1, 1, 1, 1, 1, 1]
-            self.bounds = torch.tensor([lower_bounds, upper_bounds], dtype=torch.float)
+        self._modified_space = CompositeSRAMParameterSpace(config_path)
+        self.bounds = self._modified_space.bounds
+
+    @property
+    def dim(self):
+        return self._modified_space.dim
+
+    def get_default_normalized_vector(self):
+        return self._modified_space.get_default_normalized_vector()
 
     def convert_params(self, x):
         """
         Convert normalized parameters [0,1] to actual parameter values
         将归一化参数[0,1]转换为实际参数值
         """
-        if self._modified_space is not None:
-            return self._modified_space.convert_params(x)
-
-        # Fallback: should not reach here in normal operation
-        raise RuntimeError("CompositeSRAMParameterSpace not initialized")
+        return self._modified_space.convert_params(x)
 
     def print_params(self, params):
         """
         Print parameter information
         打印参数信息
         """
-        if self._modified_space is not None:
-            return self._modified_space.print_params(params)
-
-        print("Parameters / 参数:")
-        for key, value in params.items():
-            print(f"  {key}: {value}")
+        return self._modified_space.print_params(params)
 
 
 # Constrained optimizer
