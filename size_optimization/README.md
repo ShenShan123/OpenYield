@@ -4,7 +4,7 @@ This directory contains two independent workflows: circuit-backed searches that 
 
 ## Circuit-backed search
 
-Install the OpenYield environment from `environment.yml`, confirm `Xyce` is on `PATH`, then install any optional packages required by the chosen method. `config_sram.yaml` and the circuit YAMLs define the parameter ranges; `exp_utils.py` connects them to the compiler. The driver sizes and timing lookup remain fixed across cell candidates and PVT samples.
+Install the OpenYield environment from `environment.yml`, confirm `Xyce` is on `PATH`, then install any optional packages required by the chosen method. The circuit YAMLs under `sram_compiler/config_yaml/` define the parameter ranges: `sram_6t_cell.yaml` sets the cell widths, length and their defaults, and the periphery YAMLs set the sense-amplifier, wordline-driver and precharge ranges. `exp_utils.py` connects them to the compiler. The cell ranges in `config_sram.yaml` are a copy that the search does not read. The driver sizes and timing lookup remain fixed across cell candidates and PVT samples.
 
 | Method | Script |
 |---|---|
@@ -35,7 +35,7 @@ Every circuit-backed evaluation checks two delay limits. Read delay must stay wi
 
 Single-objective searches rank candidates by `merit - 10 * constraint_violation`, and a failed simulation scores -100. Each search returns its best feasible design, or the least-violating design when none is feasible; the returned `merit` is the raw FoM. NSGA-II uses constrained domination, MOEA/D replaces neighbours feasibility-first, and MOBO weights expected hypervolume improvement by a feasibility model. Their Pareto sets hold only feasible designs when any exist.
 
-The read baseline and the `experiment.py` starting point use the compiler's default cell (pull-down 205 nm, length 50 nm), which lies outside the search ranges in `config_sram.yaml` (pull-down at most 135 nm, length at least 70 nm). In our real-Xyce checks, 1 of 28 successful search candidates met both limits. At 32x1, 10 of 11 missed the read limit; at 16x16 to 32x32, all 17 missed the 100 ps write limit. The returned design was then the starting design or the least-violating candidate.
+The read baseline and the `experiment.py` starting point use the compiler's default cell (pull-up 90 nm, pull-down 205 nm, pass-gate 135 nm, length 50 nm). It lies inside the search ranges from `sram_6t_cell.yaml`: pull-up 72–108 nm, pull-down 164–246 nm, pass-gate 108–162 nm, length 45–60 nm. The earlier search ranges, read from `config_sram.yaml`, excluded the default cell (pull-down at most 135 nm, length at least 70 nm). Under those earlier ranges, 1 of 28 successful search candidates met both limits in our real-Xyce checks. At 32x1, 10 of 11 missed the read limit; at 16x16 to 32x32, all 17 missed the 100 ps write limit. The returned design was then the starting design or the least-violating candidate. These checks have not been repeated with the current ranges.
 
 Many sampled transistor sizes fail in simulation: the write does not finish inside the clock window, precharge overlaps the access, or Xyce aborts. These count as failed evaluations; the search continues.
 
